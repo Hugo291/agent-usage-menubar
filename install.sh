@@ -64,6 +64,12 @@ if ! command -v ccusage >/dev/null 2>&1 \
    && [ ! -x /opt/homebrew/bin/ccusage ] && [ ! -x /usr/local/bin/ccusage ]; then
   warn "ccusage not found — quota percentages will still work, but the daily cost / token figures will be hidden."
   warn "To enable them later:  npm install -g ccusage   (or:  bun install -g ccusage)"
+else
+  # Before 20.0.49, ccusage prices 1-hour cache writes at the 5-minute rate: totals too low.
+  CCV="$(PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" ccusage --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+  if [ -n "$CCV" ] && [ "$(printf '%s\n20.0.49\n' "$CCV" | sort -V | head -1)" != "20.0.49" ]; then
+    warn "ccusage $CCV underestimates Claude's cost. Update it:  npm install -g ccusage@latest"
+  fi
 fi
 
 # --------------------------------------------------------- source bootstrap ---
@@ -139,6 +145,9 @@ if [ -f "$SRC_DIR/AgentUsageWidget.swift" ]; then
 </dict>
 </plist>
 AXPLIST
+  # Same logos as the menu: a sandboxed extension can only read its own bundle.
+  mkdir -p "$AX/Contents/Resources"
+  [ ! -d "$SRC_DIR/ProviderIcons" ] || cp -R "$SRC_DIR/ProviderIcons" "$AX/Contents/Resources/ProviderIcons"
   # A widget extension must be sandboxed; that is exactly why it is fed a snapshot.
   ENT="$(mktemp)"
   cat > "$ENT" <<'ENTPLIST'

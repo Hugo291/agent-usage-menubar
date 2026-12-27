@@ -42,7 +42,7 @@
   .stage{display:flex;justify-content:center;padding:34px 0 0}
   .macframe{
     width:600px;max-width:100%;border-radius:16px;overflow:hidden;position:relative;
-    min-height:640px;padding-bottom:24px;
+    min-height:400px;padding-bottom:24px;
     background:radial-gradient(135% 130% at 78% -18%, #8f82ff 0%, #b06ab3 42%, #3c2a68 100%);
     box-shadow:0 26px 70px rgba(0,0,0,.34);
   }
@@ -181,40 +181,25 @@
   <div class="macframe" aria-label="macOS menu-bar dropdown preview">
     <div class="macbar">
       <span class="clock">Fri 14 Jun&nbsp;&nbsp;9:41 AM</span>
-      <span class="item">⌛&nbsp;70%&nbsp;&nbsp;🗓&nbsp;20%&nbsp;&nbsp;$437
+      <span class="item">🗓&nbsp;38%&nbsp;&nbsp;$436
         <div class="macmenu">
-          <div class="h" data-en="Usage — Claude · Codex · Ollama" data-fr="Usage — Claude · Codex · Ollama"></div>
+          <div class="ph"><span data-en="$437 today" data-fr="$437 aujourd’hui"></span><span class="cost" data-en="≈ $768 by midnight" data-fr="≈ $768 à minuit"></span></div>
           <div class="div"></div>
 
-          <div class="ph"><span>Claude · max</span><span class="cost">$436</span></div>
-          <div class="qr">⌛<span class="ql">5h</span><span class="track"><span style="width:70%;background:#15a049"></span></span><span class="pct g">70%</span></div>
-          <div class="rst" data-en="resets today at 05:37 · in 2 h" data-fr="reset aujourd’hui à 05:37 · dans 2 h"></div>
-          <div class="qr">🗓<span class="ql" data-en="week" data-fr="hebdo"></span><span class="track"><span style="width:20%;background:#df8409"></span></span><span class="pct o">20%</span></div>
-          <div class="rst" data-en="resets tomorrow at 15:37 · in 35 h" data-fr="reset demain à 15:37 · dans 35 h"></div>
+          <div class="ph"><span>Claude · Ultra</span><span class="cost">$436</span></div>
+          <div class="qr">🗓<span class="ql" data-en="week" data-fr="hebdo"></span><span class="track"><span style="width:38%;background:#15a049"></span></span><span class="pct g">38%</span></div>
+          <div class="rst" data-en="At this pace: empty Sun 16 around 17:00" data-fr="À ce rythme : vide dim. 16 vers 17 h"></div>
           <div class="div"></div>
 
-          <div class="ph"><span>Codex · plus</span><span class="cost">$0.75</span></div>
+          <div class="ph"><span>Codex · Plus</span><span class="cost">$0.75</span></div>
+          <div class="qr">⌛<span class="ql" data-en="5h" data-fr="5 h"></span><span class="track"><span style="width:100%;background:#15a049"></span></span><span class="pct g">100%</span></div>
           <div class="qr">🗓<span class="ql" data-en="week" data-fr="hebdo"></span><span class="track"><span style="width:78%;background:#15a049"></span></span><span class="pct g">78%</span></div>
-          <div class="rst" data-en="resets Mon 21 Jul · in 74 h" data-fr="reset lun. 21 juil. · dans 74 h"></div>
-          <div class="foot" data-en="last reading 2 min ago" data-fr="dernier relevé il y a 2 min"></div>
+          <div class="rst" data-en="resets in 5 d 2 h" data-fr="reset dans 5 j 2 h"></div>
           <div class="div"></div>
 
-          <!-- Ollama Cloud : pas de colonne coût — son API ne publie qu'un chiffre
-               sur 4 semaines, qui jurerait avec les montants du JOUR ci-dessus. -->
-          <div class="ph"><span>Ollama · pro</span></div>
-          <div class="qr">⚡<span class="ql" data-en="session" data-fr="session"></span><span class="track"><span style="width:100%;background:#15a049"></span></span><span class="pct g">100%</span></div>
-          <div class="rst" data-en="resets in 3 h" data-fr="reset dans 3 h"></div>
-          <div class="qr">🗓<span class="ql" data-en="week" data-fr="hebdo"></span><span class="track"><span style="width:73%;background:#15a049"></span></span><span class="pct g">73%</span></div>
-          <div class="rst" data-en="resets Mon 17 Jun · in 74 h" data-fr="reset lun. 17 juin · dans 74 h"></div>
-          <div class="div"></div>
-
-          <div class="foot" data-en="Today $437 · ~$768 projected" data-fr="Aujourd’hui $437 · ~$768 projeté"></div>
-          <div class="div"></div>
-          <div class="foot" data-en="Updated just now" data-fr="Mis à jour à l’instant"></div>
-          <div class="act"><span data-en="Menu bar" data-fr="Barre de menus"></span><span class="chev">›</span></div>
-          <div class="act"><span data-en="Language" data-fr="Langue"></span><span class="chev">›</span></div>
-          <div class="act sel"><span data-en="Refresh" data-fr="Rafraîchir"></span></div>
-          <div class="act"><span data-en="Quit" data-fr="Quitter"></span></div>
+          <div class="act sel"><span data-en="Refresh" data-fr="Rafraîchir"></span><span class="chev">⌘R</span></div>
+          <div class="act"><span data-en="Settings…" data-fr="Réglages…"></span><span class="chev">⌘,</span></div>
+          <div class="act"><span data-en="Quit" data-fr="Quitter"></span><span class="chev">⌘Q</span></div>
         </div>
       </span>
     </div>
@@ -236,22 +221,17 @@
 
       <div class="wg">
         <div class="wcard">
-          <div class="wph">Claude<span class="pl">max</span><span class="wc">$436</span></div>
-          <div class="wq"><span class="l" data-en="5h" data-fr="5h"></span><span class="t"><i style="width:84%;background:#15a049"></i></span><span class="p g">84%</span><span class="rt" data-en="↻ 2 h" data-fr="↻ 2 h"></span></div>
-          <div class="wq"><span class="l" data-en="week" data-fr="hebdo"></span><span class="t"><i style="width:29%;background:#15a049"></i></span><span class="p g">29%</span><span class="rt" data-en="↻ 10 h" data-fr="↻ 10 h"></span></div>
+          <div class="wph">Claude<span class="pl">Ultra</span><span class="wc">$436</span></div>
+          <div class="wq"><span class="l" data-en="week" data-fr="hebdo"></span><span class="t"><i style="width:38%;background:#15a049"></i></span><span class="p g">38%</span><span class="rt" data-en="3 d 5 h" data-fr="3 j 5 h"></span></div>
           <div class="wdiv"></div>
-          <div class="wph">Codex<span class="pl">plus</span><span class="wc">$34</span></div>
-          <div class="wq"><span class="l" data-en="5h" data-fr="5h"></span><span class="t"><i style="width:0%;background:#cf3b30"></i></span><span class="p r">0%</span><span class="rt"></span></div>
-          <div class="wq"><span class="l" data-en="week" data-fr="hebdo"></span><span class="t"><i style="width:53%;background:#15a049"></i></span><span class="p g">53%</span><span class="rt" data-en="↻ 145 h" data-fr="↻ 145 h"></span></div>
-          <div class="wdiv"></div>
-          <div class="wph">Ollama<span class="pl">pro</span></div>
-          <div class="wq"><span class="l" data-en="session" data-fr="session"></span><span class="t"><i style="width:100%;background:#15a049"></i></span><span class="p g">100%</span><span class="rt" data-en="↻ 3 h" data-fr="↻ 3 h"></span></div>
-          <div class="wq"><span class="l" data-en="week" data-fr="hebdo"></span><span class="t"><i style="width:73%;background:#15a049"></i></span><span class="p g">73%</span><span class="rt" data-en="↻ 74 h" data-fr="↻ 74 h"></span></div>
+          <div class="wph">Codex<span class="pl">Plus</span><span class="wc">$0.75</span></div>
+          <div class="wq"><span class="l" data-en="5h" data-fr="5 h"></span><span class="t"><i style="width:100%;background:#15a049"></i></span><span class="p g">100%</span><span class="rt"></span></div>
+          <div class="wq"><span class="l" data-en="week" data-fr="hebdo"></span><span class="t"><i style="width:78%;background:#15a049"></i></span><span class="p g">78%</span><span class="rt" data-en="5 d 2 h" data-fr="5 j 2 h"></span></div>
           <div class="wchart">
-            <div class="lbl" data-en="Tokens today" data-fr="Tokens du jour"></div>
-            <div class="stack"><i style="flex:98;background:#3B82F6"></i><i style="flex:2;background:#F59E0B"></i></div>
-            <div class="wleg"><span><em style="background:#3B82F6"></em>Claude 98% <span class="tk">2.7B</span></span><span><em style="background:#F59E0B"></em>Codex 2% <span class="tk">68M</span></span></div>
-            <div class="wfoot"><span data-en="Today" data-fr="Aujourd’hui"></span> <b>$2166</b> · ~$2258</div>
+            <div class="lbl" data-en="Where Claude's cost goes" data-fr="Où part le coût Claude"></div>
+            <div class="stack"><i style="flex:44;background:#1F4E8C"></i><i style="flex:36;background:#4C8BD6"></i><i style="flex:20;background:#A9CCF2"></i></div>
+            <div class="wleg"><span><em style="background:#1F4E8C"></em><span data-en="cache write" data-fr="cache écrit"></span> <span class="tk">$192</span></span><span><em style="background:#4C8BD6"></em><span data-en="cache read" data-fr="cache lu"></span> <span class="tk">$157</span></span><span><em style="background:#A9CCF2"></em><span data-en="output" data-fr="sortie"></span> <span class="tk">$87</span></span></div>
+            <div class="wfoot"><span data-en="Today" data-fr="Aujourd’hui"></span> <b>$437</b> · ≈ $768</div>
           </div>
         </div>
         <div class="cap"><b>Agent Usage</b> — <span data-en="quotas at a glance" data-fr="les quotas d’un coup d’œil"></span></div>
@@ -270,8 +250,6 @@
           <div class="wsplit"><span class="n" data-en="output" data-fr="output"></span><span class="tk">4k</span><span class="d">$0.13</span></div><div class="sb" style="width:8%"></div>
           <div class="wsplit"><span class="n" data-en="cache read" data-fr="cache read"></span><span class="tk">217k</span><span class="d">$0.11</span></div><div class="sb" style="width:6%"></div>
           <div class="wchart">
-            <div class="lbl" data-en="Tokens today" data-fr="Tokens du jour"></div>
-            <div class="stack"><i style="flex:98;background:#3B82F6"></i><i style="flex:2;background:#F59E0B"></i></div>
             <div class="wfoot"><span data-en="Today" data-fr="Aujourd’hui"></span> <b>$2166</b></div>
           </div>
         </div>
@@ -279,7 +257,6 @@
       </div>
 
     </div>
-    <p class="hint" style="margin-top:18px" data-en="Ollama has no bar in the token chart on purpose: its API reports request counts, not tokens." data-fr="Ollama n’a pas de barre dans le graphe de tokens, volontairement : son API compte des requêtes, pas des tokens."></p>
   </div>
 </section>
 <section class="block">
@@ -288,7 +265,7 @@
     <div class="grid">
       <div class="feat"><div class="ic">⌛</div><h3>Real quotas, live</h3><p>Your Claude 5-hour and weekly limits straight from Anthropic's server — account-wide, so it already counts Desktop, Code and web.</p></div>
       <div class="feat"><div class="ic">🤖</div><h3>Codex too</h3><p>Your Codex weekly quota (OpenAI moved Codex to a single weekly window in 2026), read from your local Codex session logs.</p></div>
-      <div class="feat"><div class="ic">🦙</div><h3>Ollama Cloud</h3><p>Session &amp; weekly quotas from <code>ollama.com/api/usage</code>. Opt-in: drop an API key in <code>~/.ollama/widget-key</code> and the section appears — no key, no section.</p></div>
+      <div class="feat"><div class="ic">🦙</div><h3>Ollama Cloud</h3><p>A warning when a cloud model hits its limit, and session &amp; weekly quotas whenever Ollama reports them. Opt-in: drop an API key in <code>~/.ollama/widget-key</code>.</p></div>
       <div class="feat"><div class="ic">🧩</div><h3>Desktop widgets</h3><p>Two real WidgetKit widgets for Notification Centre: quotas at a glance, and today's cost split by token type — cache read, cache write, output, input.</p></div>
       <div class="feat"><div class="ic">💲</div><h3>Cost &amp; projection</h3><p>Today's combined cost (via ccusage) with an end-of-day projection at your current rate.</p></div>
       <div class="feat"><div class="ic">🔄</div><h3>Self-refreshing token</h3><p>Renews its own OAuth token from the keychain — no need to keep a terminal open. Read-only, never touches your prompts.</p></div>

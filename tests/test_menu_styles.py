@@ -10,6 +10,7 @@ source = source.replace('UserDefaults.standard.data(forKey: prefsKey)', 'try? JS
 source += r'''
 enum TestStyle { static var value: String? = "normal" }
 enum TestProviders { static var values: [AddedProvider] = [] }
+UserDefaults.standard.register(defaults: ["widgetLanguage": "en"])
 let app = NSApplication.shared
 let delegate = AppDelegate()
 var usage = Usage()
@@ -26,7 +27,7 @@ let normalCount = delegate.menu.items.count
 TestStyle.value = "compact"
 delegate.rebuildMenu(usage: usage)
 assert(delegate.menu.items.count < normalCount, "balanced mode puts resets on quota rows")
-assert(texts().contains { $0.contains("↻") })
+assert(texts().contains { $0.contains("90%") && $0.contains("59 min") }, "time left stays on the quota row")
 TestStyle.value = "ultra"
 delegate.rebuildMenu(usage: usage)
 assert(delegate.menu.items.count < normalCount)

@@ -8,34 +8,34 @@ A tiny native macOS menu-bar widget that shows **what you have left** across
 **Claude**, **Codex** and **Ollama Cloud**, at a glance:
 
 - ⌛ your **5-hour** rolling window and 🗓 your **weekly** quota — for each
-  (Ollama reports a **session** window instead of a 5-hour one);
+  (only the windows your plan has: Claude **Ultra**, formerly Max 20x, has no 5-hour limit);
+- ⏱ your **pace**: a mark on each bar shows how much *time* is left, and when you are going too
+  fast the menu says when the quota will run out ("At this pace: empty Sun 16 around 17:00");
 - 💲 today's **combined cost** (via [`ccusage`](https://github.com/ryoppippi/ccusage)) with an **end-of-day projection**;
 - 🔔 an optional **notification** the moment a quota window resets.
 
-The menu-bar icons stay monochrome and only turn **orange/red** when a quota gets low.
+The menu-bar icons stay monochrome and only turn **orange** (25% left or less) or **red** (10% or less) when a quota gets low.
 Click them for the full breakdown.
 
 **▶︎ Live demo & screenshot:** <https://hugo291.github.io/agent-usage-menubar/>
 
 ```
-  ⌛70%  🗓20%  $436            ← menu bar (here: Claude — see "Menu bar" below)
-┌────────────────────────────────────┐
-│ Usage — Claude · Codex · Ollama    │
-│ Claude · max                 $436  │
-│  ⌛ 5h    ▬▬▬▬▬▬▭▭▭▭   70%         │
-│    resets today at 05:37 · in 2 h  │
-│  🗓 week  ▬▬▭▭▭▭▭▭▭▭   20%          │
-│    resets tomorrow at 15:37        │
-│ Codex · plus                 $0.75 │
-│  🗓 week  ▬▬▬▬▬▬▬▭▭▭   78%          │
-│    resets Mon 21 Jul · in 74 h     │
-│  last reading 2 min ago            │
-│ Ollama · pro                       │
-│  ⚡ session ▬▬▬▬▬▬▬▬▬▬  100%       │
-│  🗓 week   ▬▬▬▬▬▬▬▭▭▭   73%         │
-│ Today $437 · ~$768 projected       │
-│ Menu bar ▸ · Language ▸ · Refresh  │
-└────────────────────────────────────┘
+  🗓 38%  $436                  ← menu bar (here: Claude, see "Menu bar" below)
+┌──────────────────────────────────────┐
+│ $437 today        ≈ $768 by midnight │
+│ ──────────────────────────────────── │
+│ Claude [Ultra]               $436.00 │
+│ week  ▬▬▬▬▭│▭▭▭▭▭     38%    3 d 5 h │
+│       At this pace: empty Sun 16 …   │
+│ ──────────────────────────────────── │
+│ Codex [Plus]  3 h ago          $0.75 │
+│ 5h    ▬▬▬▬▬▬▬▬▬▬▬    100%            │
+│ week  ▬▬▬▬▬▬▬▬│▬▭     78%    5 d 2 h │
+│ ──────────────────────────────────── │
+│ Refresh  6 min ago                ⌘R │
+│ Settings…                         ⌘, │
+│ Quit                              ⌘Q │
+└──────────────────────────────────────┘
 ```
 
 ## Notification Centre / desktop widget
@@ -45,14 +45,12 @@ right-click the desktop → **Edit Widgets**, or click the clock → scroll down
 
 | Widget | Shows | Sizes |
 |---|---|---|
-| **Agent Usage** | Claude + Codex quotas, today's cost, projection — **plus Ollama Cloud on the large size** | small, medium, large |
+| **Agent Usage** | the quotas and pace of the providers shown in the menu, today's cost, projection; on the large size, **where Claude's cost goes** | small, medium, large |
 | **Agent Usage — Cost detail** | today's cost **split by token type** (cache read / cache write / output / input), with a proportion bar per row | small, medium, large |
 
-Both **large** sizes also carry a **token-share bar**: today's tokens split by provider, as a
-stacked bar with a legend (`Claude 97% · Codex 3%`). It is on the large sizes only — a widget
-does not scroll, and the smaller ones are already full. **Ollama Cloud is deliberately absent
-from it** because its API reports `request_count`, not tokens; folding requests into a token
-comparison would make the percentages wrong.
+A widget does not scroll, so each size shows what fits: when space runs out, the large one drops
+the cost bar first, then keeps only the tightest window of each provider. Each widget carries the
+time of its figures.
 
 The split is the same one the menu-bar app computes — no prices are hardcoded, a known total is
 divided by price *ratios*, so the rows always add up to the cost shown.
@@ -75,20 +73,20 @@ Two consequences worth knowing:
 ## What the menu bar shows
 
 The dropdown always lists **every** provider it has data for. The bar itself is yours to choose,
-from the **Menu bar** submenu — handy when one provider runs dry and you want another under your
+from **Settings… → General → Indicator** — handy when one provider runs dry and you want another under your
 eyes without clicking:
 
 | Choice | Bar shows |
 |---|---|
-| **Claude** (default) | `⌛70% 🗓20% $436` — Claude's 5h + weekly, and Claude's cost |
-| **Codex** | `🗓78% $0.75` — Codex's weekly, and Codex's cost |
-| **Ollama** | `⚡100% 🗓73%` — Ollama's session + weekly, and **no cost**: its API only reports a 4-week figure, which would clash with the daily numbers everywhere else |
+| **Claude** (default) | `⌛70% 🗓38% $436` — Claude's 5h + weekly, and Claude's cost (weekly alone on Ultra) |
+| **Codex** | `⌛100% 🗓78% $0.75` — Codex's windows, and Codex's cost |
+| **Ollama** | Ollama's session + weekly when its API reports them, a warning when a limit was just hit, and **no cost** |
 | **Today's total cost** | `$437` — the combined spend, nothing else |
 
 The cost always follows the same choice, so the whole bar talks about one thing.
 
 **Today's total cost** shows money only, on purpose: dollars add up across providers, percentages don't
-(70% left of Claude's weekly and 78% of Codex's are two unrelated resources — a sum or an average
+(38% left of Claude's weekly and 78% of Codex's are two unrelated resources — a sum or an average
 of them would be a made-up number). The percentages stay one click away in the dropdown.
 
 ## Install
@@ -116,7 +114,9 @@ curl -fsSL https://raw.githubusercontent.com/Hugo291/agent-usage-menubar/main/in
 
 > **Optional:** install [`ccusage`](https://github.com/ryoppippi/ccusage)
 > (`npm i -g ccusage`) to unlock the daily **$ cost** and **token** figures. The quota
-> percentages work without it.
+> percentages work without it. Use version **20.0.49 or later** (`npm i -g ccusage@latest`):
+> older ones price Claude's 1-hour cache writes at the 5-minute rate, so the Claude total
+> comes out too low.
 
 ## Where the numbers come from
 
@@ -124,18 +124,29 @@ These are **real server-side numbers**, not a local guess.
 
 ### Claude — live, account-wide
 The 5-hour / weekly percentages come from `GET https://api.anthropic.com/api/oauth/usage`,
-read with the OAuth token Claude Code stores in your **macOS keychain**. On a Max plan these
+read with the OAuth token Claude Code stores in your **macOS keychain**. On a Max or Ultra plan these
 limits are **shared across all Claude surfaces** (Desktop, Code, claude.ai), so the figures
 already include your Desktop usage.
 
 **Self-refreshing token (no terminal needed).** The OAuth access token expires every few
 hours. The widget **renews it itself** using the refresh token in the keychain, then writes
-the updated item back — so you never have to keep a terminal open. It only ever touches the
+the updated item back through the Keychain API (never on a command line, where other processes
+could read it) — so you never have to keep a terminal open. It only ever touches the
 access/refresh token; it never reads your prompts.
 
 **Gentle on the endpoint.** `/usage` rate-limits rapid polling, so the widget refreshes in
 the background every ~10 min and, on menu open, only re-fetches when the data is older than
 5 minutes — otherwise it shows the cached value. A transient `429` is treated as harmless.
+
+**Plan name.** The keychain says `max` for both Max 5x and Max 20x; the rate-limit tier next to it
+tells them apart, and the 20x tier is shown under its current name, **Ultra**. A weekly limit of
+its own for one model (Fable, for instance) gets its row once you have started using it.
+
+### Pace
+Each window knows its length and its reset time, so the app knows how much *time* is left: that is
+the mark on the bar. If consumption goes on at the average rate of the window and runs out before
+the reset, the menu and the widgets say when. Nothing is extrapolated during the first 5% of a
+window, where a single burst would raise a false alarm.
 
 ### Codex — read from local logs (no API)
 The widget reads quota snapshots from local Codex logs. It classifies windows by
@@ -156,6 +167,10 @@ Claude quotas keep their original refresh timestamp. macOS still controls when
 a WidgetKit redraw request is displayed.
 
 ### Ollama Cloud — opt-in, needs an API key
+> **Since October 2026** that endpoint returns request counters only, no quota: the section then
+> stays hidden, except right after a cloud model answered `429` (read from Ollama's local logs).
+> What follows applies whenever the quotas are reported.
+
 Ollama Cloud publishes its quota at `GET https://ollama.com/api/usage`, and nothing else works:
 there is no local trace to read (the desktop app's database only holds conversations), and the
 CLI's Ed25519 signature is only good for the model registry. So this section is **off unless you
@@ -167,7 +182,7 @@ printf '%s' 'YOUR_KEY' > ~/.ollama/widget-key && chmod 600 ~/.ollama/widget-key
 ```
 
 The widget reads that file at each refresh and never writes the key anywhere. With no file, the
-Ollama section simply does not appear — the menu, the widgets and the **Menu bar ▸ Ollama** choice
+Ollama section simply does not appear — the menu, the widgets and the **Ollama** indicator
 all skip it, and nothing else changes.
 
 The account **plan** shown next to the name (`Ollama · pro`) comes from `POST /api/me`.
@@ -235,16 +250,14 @@ sent straight to `11434` / `1234` stays invisible, by construction), and the cou
 archive. If the port is already taken the menu says so rather than counting nothing in
 silence.
 
-Local tokens are deliberately kept **out of** the daily cost, the projection and the
-widget's token-share bar: that bar compares *billed* tokens, and folding in free ones
-would make its percentages mean nothing.
+Local tokens are deliberately kept **out of** the daily cost and the projection.
 
 ### Automatic model switches (`~/.ai/llm-bascules.jsonl`)
 Other tools that fall back from one LLM to another (quota hit, timeout…) can log each switch
-here; the menu then shows **"Model switches today: N"**, the switches grouped by route
+here; the menu then shows **"Model switches"** and today's count, the switches grouped by route
 (`from → to`, count, time of the last one) and the reason of the last one underneath.
 The file is optional — no file, or no switch today, hides the section. Toggle it in
-Preferences → Visible sections ("Model switches", independent of "Local models").
+Settings → Providers → Other menu sections.
 
 One JSON object per line, appended by the writer:
 
@@ -267,16 +280,16 @@ write-price + cache-read × read-price`, summed per model. It's what the usage *
 pay-as-you-go, **not** what a subscription actually bills.
 
 **Where the money goes.** **Hover either cost** in the menu for a per-token-type split — usually
-a reminder that *cache*, not output, drives the number. Prefer it always visible? Toggle **Show
-cost by token type** in the menu to pin the breakdown as its own rows under each provider. The
-split needs no hardcoded prices: it distributes the known total using price *ratios* only.
-- **Claude** — cache read / cache write / output / input. Anthropic's ratios are identical on
-  every model (output 5×, cache-write 1.25×, cache-read 0.1× input), so the split is exact.
-- **Codex** — cache read / output / input. Cache-read is 0.1× input across the whole GPT-5
-  family; the output multiplier is 8× up to gpt-5.3 and 6× from gpt-5.4 on, read from the model
-  name and averaged when a day mixes models. There is no cache-*write* row: Codex does log a
-  `cache_write_input_tokens` counter, but it reads 0 in practice and `ccusage`'s Codex parser
-  never looks at it — so no write cost enters the total being split.
+a reminder that *cache*, not output, drives the number. Prefer it always visible? Turn on **Cost
+by token type** in Settings to pin the breakdown as its own rows under each provider. The
+split needs no hardcoded prices: it distributes the known total using price *ratios* only, so the
+rows always add up to it. Rows under 1% are left to the tooltip.
+- **Claude** — output is 5× input on every model, cache write 1.25× (5 minutes) or 2× (1 hour).
+  Cache read depends on the model: 0.1× input, 0.05× from Opus/Sonnet 5.5 on, 0.025× from
+  Fable 5.1 on. The split is done model by model, on each model's own cost.
+- **Codex** — output is 8× input up to gpt-5.3, 6× up to gpt-5.x, 5× from gpt-6 on; cache read is
+  0.1×, then 0.05× from gpt-6.1 on. `ccusage` gives one cost per day, not per model, so on a day
+  that mixes models with different base prices the split is an estimate; with one model it is exact.
 
 **`codex exec --ephemeral` runs.** `--ephemeral` stops Codex from writing its session file, so
 `ccusage` never sees those tokens and they count as $0. The optional `codex-shim` fixes that:
@@ -296,7 +309,7 @@ usage only** — Claude Desktop chats aren't logged locally, so they aren't coun
 ## Language
 
 The whole interface is available in **English (default)** and **French**. Switch it from the
-**Language** submenu in the menu — the change is instant and remembered.
+**Settings… → General** — the change is instant and remembered.
 
 ## Preferences and additional providers
 

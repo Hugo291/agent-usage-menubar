@@ -85,7 +85,6 @@ enum TokenBreakdownPref {
         enabled = on
         UserDefaults.standard.set(on, forKey: key)
     }
-    static func toggle() { set(!enabled) }
 }
 
 enum DetailedMenuStyle: String, CaseIterable {
@@ -97,7 +96,7 @@ enum DetailedMenuStyle: String, CaseIterable {
         switch self {
         case .normal: return I18n.t("Normal (full details)", "Normal (détails complets)")
         case .compact: return I18n.t("Balanced compact", "Compact équilibré")
-        case .ultra: return I18n.t("Ultra-lines", "Ultra-lignes")
+        case .ultra: return I18n.t("One line each", "Une ligne")
         case .folded: return I18n.t("Expandable compact", "Compact dépliable")
         }
     }
@@ -125,6 +124,7 @@ struct AddedProvider: Codable {
     var dailyCostPath: String = ""
     var alibaba: Bool? = nil  // Optionnel : les configs enregistrées avant Alibaba se décodent toujours.
     var isAlibaba: Bool { alibaba == true }
+    var iconID: String { openRouter ? "openrouter" : isAlibaba ? "alibaba" : id }
 }
 
 struct DetectedProvider {
@@ -152,6 +152,19 @@ struct ProviderReading: Codable {
     var cost24h: Double?  // Alibaba : valeur au tarif des tokens des 24 h, quota gratuit compris.
     var balance: Double?  // OpenRouter : solde du COMPTE (toutes clés), en dollars.
     var totalCredits: Double?
+}
+
+extension ProviderReading {
+    var windows: [QuotaWindow] {
+        if let requests = dailyRequestsRemaining, let limit = dailyRequestLimit, limit > 0 {
+            return [QuotaWindow(label: I18n.t("day", "jour"), limit: Limit(utilization: 100 - requests / limit * 100, resetsAt: nil))]
+        }
+        if let plan = plan, freeQuotas != nil {
+            return plan.map { QuotaWindow(label: $0.label, limit: Limit(utilization: $0.used, resetsAt: $0.resetsAt)) }
+        }
+        return remaining.map { [QuotaWindow(label: freeQuotas == nil ? "quota" : I18n.t("free", "gratuit"),
+                                            limit: Limit(utilization: 100 - $0, resetsAt: nil))] } ?? []
+    }
 }
 
 /// Fenêtre de quota d'un abonnement : `used` en % (0–100), remise à zéro à `resetsAt`.
@@ -653,54 +666,72 @@ enum Alibaba {
 
 // MARK: - Ventilation du coût par type de token
 
-/// Où part l'argent, en dollars par type de token. Partagé par le menu déroulant
-/// (infobulle + lignes) ET par le widget WidgetKit — une seule source de vérité.
-///
-/// On ne code AUCUN prix en dur : on répartit un coût TOTAL déjà connu (celui de
-/// `ccusage`) au prorata des rapports de prix. Les lignes somment donc toujours
-/// exactement au total affiché, même quand les tarifs changent.
+/// Rapports de prix par type de token, relatifs à l'input du même modèle. Aucun prix
+/// en dur : seuls ces rapports le sont, vérifiés le 28/12/2026 sur la grille d'Anthropic
+/// et la table LiteLLM (celle de `ccusage`). Côté Claude l'output vaut 5× l'input et
+/// l'écriture de cache 1,25× (5 min) ou 2× (1 h) sur TOUS les modèles ; seule la lecture varie.
+enum PriceRatio {
+    static func claudeCacheRead(_ model: String) -> Double {
+        guard let r = model.range(of: #"(fable|mythos|opus|sonnet)-5-[0-9](?![0-9])"#, options: .regularExpression),
+              let minor = model[r].last?.wholeNumberValue else { return 0.1 }
+        if model.contains("opus") || model.contains("sonnet") { return minor >= 5 ? 0.05 : 0.1 }
+        return minor >= 1 ? 0.025 : 0.1
+    }
+    /// La génération se lit dans le nom (« gpt-5.6-sol » → 5.6) ; sans numéro
+    /// (« codex-auto-review »), on prend la génération courante.
+    static func openAI(_ model: String) -> (cacheRead: Double, output: Double) {
+        guard let r = model.range(of: #"[0-9]+(\.[0-9]+)?"#, options: .regularExpression),
+              let v = Double(model[r]) else { return (0.05, 5) }
+        return (v >= 6.1 ? 0.05 : 0.1, v < 5.4 ? 8 : v < 6 ? 6 : 5)
+    }
+}
+
+/// Dollars du jour par type de token : un coût TOTAL déjà connu (celui de `ccusage`),
+/// réparti au prorata de poids « tokens × rapport de prix ». La somme des postes
+/// retombe donc toujours sur le total.
+struct TokenCosts: Codable {
+    var input = 0.0, output = 0.0, cacheWrite = 0.0, cacheRead = 0.0
+
+    mutating func add(cost: Double, input i: Double, output o: Double, cacheWrite w: Double, cacheRead r: Double) {
+        let sum = i + o + w + r
+        guard cost > 0, sum > 0 else { return }
+        input += cost * i / sum
+        output += cost * o / sum
+        cacheWrite += cost * w / sum
+        cacheRead += cost * r / sum
+    }
+}
+
+/// Où part l'argent, du poste le plus cher au moins cher. Partagé par le menu
+/// (infobulle + lignes) ET par le widget WidgetKit : une seule source de vérité.
 enum Breakdown {
     typealias Split = (label: String, dollars: Double, tokens: Double)
 
-    private static func split(total: Double,
-                              _ rows: [(label: String, tokens: Double, weight: Double)]) -> [Split]? {
-        let W = rows.reduce(0.0) { $0 + $1.weight }
-        guard total > 0, W > 0 else { return nil }
-        return rows.sorted { $0.weight > $1.weight }.map {
-            (label: $0.label, dollars: total * $0.weight / W, tokens: $0.tokens)
-        }
+    private static func rows(_ c: TokenCosts?, input: Double?, output: Double?,
+                             cacheWrite: Double?, cacheRead: Double?) -> [Split]? {
+        guard let c = c else { return nil }
+        let all: [Split] = [
+            (I18n.t("cache read", "cache lu"), c.cacheRead, cacheRead ?? 0),
+            (I18n.t("cache write", "cache écrit"), c.cacheWrite, cacheWrite ?? 0),
+            (I18n.t("output", "sortie"), c.output, output ?? 0),
+            (I18n.t("input", "entrée"), c.input, input ?? 0),
+        ]
+        let used = all.filter { $0.dollars > 0 }.sorted { $0.dollars > $1.dollars }
+        return used.isEmpty ? nil : used
     }
 
-    /// Claude : rapports Anthropic IDENTIQUES sur tous les modèles (output 5×,
-    /// cache-write 1,25×, cache-read 0,1× l'input) → répartition exacte.
     static func claude(_ u: Usage) -> [Split]? {
-        guard let i = u.todayInput, let o = u.todayOutput,
-              let cw = u.todayCacheWrite, let cr = u.todayCacheRead,
-              let total = u.todayCost else { return nil }
-        return split(total: total, [
-            (I18n.t("cache read", "cache read"),   cr, cr * 0.1),
-            (I18n.t("cache write", "cache write"), cw, cw * 1.25),
-            (I18n.t("output", "output"),            o, o * 5),
-            (I18n.t("input", "input"),              i, i * 1),
-        ])
+        rows(u.claudeCosts, input: u.todayInput, output: u.todayOutput,
+             cacheWrite: u.todayCacheWrite, cacheRead: u.todayCacheRead)
     }
-
-    /// Codex : 3 postes seulement. Le cache read vaut 0,1× l'input sur toute la famille
-    /// GPT-5 ; le rapport output/input dépend de la génération (cf. `Ccusage.outputRatio`).
-    /// PAS de poste « cache write » : Codex loggue bien un `cache_write_input_tokens`,
-    /// mais (a) il vaut 0 sur tout l'historique local, et (b) le parseur Codex de ccusage
-    /// ne le lit même pas → aucun coût d'écriture n'entre dans le total qu'on répartit.
-    /// Si OpenAI se met à le facturer, c'est le TOTAL de ccusage qui sera incomplet ; la
-    /// répartition ci-dessous, elle, restera cohérente (les lignes somment au total).
     static func codex(_ u: Usage) -> [Split]? {
-        guard let i = u.codexTodayInput, let o = u.codexTodayOutput,
-              let cr = u.codexTodayCacheRead, let total = u.codexTodayCost else { return nil }
-        let m = u.codexOutputRatio ?? 6
-        return split(total: total, [
-            (I18n.t("cache read", "cache read"), cr, cr * 0.1),
-            (I18n.t("output", "output"),          o, o * m),
-            (I18n.t("input", "input"),            i, i * 1),
-        ])
+        rows(u.codexCosts, input: u.codexTodayInput, output: u.codexTodayOutput,
+             cacheWrite: u.codexTodayCacheWrite, cacheRead: u.codexTodayCacheRead)
+    }
+    /// Les postes qui comptent : sous 1 % du total, une ligne n'apprend rien.
+    static func main(_ rows: [Split]?) -> [Split] {
+        let total = (rows ?? []).reduce(0) { $0 + $1.dollars }
+        return (rows ?? []).filter { $0.dollars >= total * 0.01 }
     }
 }
 
@@ -737,46 +768,44 @@ enum WidgetFeed {
         guard let url = snapshotURL else { return }   // widget pas encore instancié
         var d: [String: Any] = ["updated": updated.timeIntervalSince1970,
                                 "lang": I18n.current.rawValue]
-        func put(_ k: String, _ v: Double?) { if let v = v { d[k] = v } }
-        func put(_ k: String, _ v: String?) { if let v = v { d[k] = v } }
-        func limit(_ prefix: String, _ l: Limit?) {
-            guard let l = l else { return }
-            d[prefix] = l.remaining
-            if let r = l.resetsAt { d[prefix + "Reset"] = r.timeIntervalSince1970 }
+        d["totalCost"] = u.totalTodayCost
+        d["projectedCost"] = u.totalTodayCost.flatMap { UI.projectedCost(spentSoFar: $0) }
+
+        // Une liste unique, déjà filtrée et traduite : l'extension n'a qu'à la dessiner.
+        var providers: [[String: Any]] = []
+        func add(_ id: String, icon: String, _ name: String, plan: String? = nil, cost: Double?, asOf: Date? = nil,
+                 windows: [QuotaWindow], error: String? = nil) {
+            guard ContentPref.visible(id), !windows.isEmpty || cost != nil || error != nil else { return }
+            var p: [String: Any] = ["id": id, "icon": icon, "name": name]
+            p["plan"] = plan.map { $0.prefix(1).uppercased() + $0.dropFirst() }
+            p["cost"] = cost
+            p["asOf"] = asOf?.timeIntervalSince1970
+            p["error"] = error
+            p["windows"] = windows.map { w -> [String: Any] in
+                var o: [String: Any] = ["label": w.label, "remaining": w.limit.remaining]
+                o["reset"] = w.limit.resetsAt?.timeIntervalSince1970
+                o["length"] = w.length
+                o["emptyAt"] = w.emptyAt?.timeIntervalSince1970
+                return o
+            }
+            providers.append(p)
         }
-        put("claudePlan", u.claudePlan)
-        limit("claudeFiveHour", u.fiveHour)
-        limit("claudeWeek", u.sevenDay)
-        put("claudeCost", u.todayCost)
-        put("codexPlan", u.codexPlan)
-        limit("codexFiveHour", u.codexFiveHour)
-        limit("codexWeek", u.codexSevenDay)
-        put("codexCost", u.codexTodayCost)
-        put("codexAsOf", u.codexAsOf?.timeIntervalSince1970)
-        limit("ollamaSession", u.ollamaSession)
-        limit("ollamaWeek", u.ollamaWeekly)
-        put("ollamaCost4w", u.ollamaCost4w)
-        put("ollamaPlan", u.ollamaPlan)
-        put("ollamaAsOf", u.ollamaAsOf?.timeIntervalSince1970)
-        put("ollamaError", u.ollamaAlert ?? u.ollamaError)
-        d["ollamaSessionInactive"] = u.ollamaSessionInactive ?? false
-        d["hiddenProviders"] = ContentPref.hidden
-        if let data = try? JSONEncoder().encode(AddedProviders.readings.filter { ContentPref.visible($0.id) }),
-           let rows = try? JSONSerialization.jsonObject(with: data) { d["addedProviders"] = rows }
-        // Tokens du jour par fournisseur, pour le graphe de répartition du widget.
-        // Ollama en est ABSENT à dessein : son API ne publie que des `request_count`,
-        // pas des tokens — les mêler fausserait les pourcentages.
-        put("claudeTokens", u.todayTokens)
-        put("codexTokens", u.codexTodayTokens)
-        put("totalCost", u.totalTodayCost)
-        put("projectedCost", u.totalTodayCost.map { UI.projectedCost(spentSoFar: $0) })
-        // Ventilation par type de token, déjà calculée et localisée ici : l'extension
-        // n'a ni les tarifs ni le mix de modèles pour la refaire de son côté.
-        func rows(_ b: [Breakdown.Split]?) -> [[String: Any]]? {
-            b.map { $0.map { ["label": $0.label, "dollars": $0.dollars, "tokens": $0.tokens] } }
+        add("claude", icon: "claude", "Claude", plan: u.claudePlan, cost: u.todayCost, windows: u.claudeWindows)
+        add("codex", icon: "codex", "Codex", plan: u.codexPlan, cost: u.codexTodayCost, asOf: u.codexAsOf, windows: u.codexWindows)
+        add("ollama", icon: "ollama", "Ollama", plan: u.ollamaPlan, cost: nil, asOf: u.ollamaAsOf, windows: u.ollamaWindows,
+            error: u.ollamaAlert ?? u.ollamaError)
+        for r in AddedProviders.readings {
+            add(r.id, icon: AddedProviders.configs.first { $0.id == r.id }?.iconID ?? r.id, r.name, cost: r.dailyCost,
+                windows: r.error == nil ? r.windows : [],
+                error: r.error.map { Alibaba.requiresLogin($0) ? Alibaba.signInRequired : $0 })
         }
-        if let r = rows(Breakdown.claude(u)) { d["claudeSplit"] = r }
-        if let r = rows(Breakdown.codex(u))  { d["codexSplit"]  = r }
+        d["providers"] = providers
+        // Ventilation par type de token : l'extension n'a ni les tarifs ni le mix de modèles.
+        func rows(_ b: [Breakdown.Split]?) -> [[String: Any]] {
+            Breakdown.main(b).map { ["label": $0.label, "dollars": $0.dollars, "tokens": $0.tokens] }
+        }
+        if ContentPref.visible("claude") { d["claudeSplit"] = rows(Breakdown.claude(u)) }
+        if ContentPref.visible("codex") { d["codexSplit"] = rows(Breakdown.codex(u)) }
 
         guard let data = try? JSONSerialization.data(withJSONObject: d) else { return }
         try? data.write(to: url, options: .atomic)
@@ -791,14 +820,40 @@ struct Limit: Codable {
     var utilization: Double
     var resetsAt: Date?
     var remaining: Double { max(0, min(100, 100 - utilization)) }
+
+    /// Une fenêtre dont l'heure de reset est passée est repartie à zéro côté serveur :
+    /// 0 % consommé plutôt qu'un vieux relevé trompeur. Le reset suivant reste inconnu
+    /// jusqu'au prochain relevé, d'où `resetsAt: nil`.
+    func freshened(now: Date = Date()) -> Limit {
+        guard let r = resetsAt, r <= now else { return self }
+        return Limit(utilization: 0, resetsAt: nil)
+    }
+
+    /// Part du TEMPS qui reste dans une fenêtre de `length` secondes (0–100) : le repère
+    /// posé sur la barre. Barre plus courte que le repère = consommation trop rapide.
+    func timeLeft(length: TimeInterval, now: Date = Date()) -> Double? {
+        guard let left = resetsAt?.timeIntervalSince(now), left > 0, left <= length else { return nil }
+        return left / length * 100
+    }
+
+    /// Heure à laquelle le quota sera vide si le rythme moyen de la fenêtre continue ;
+    /// nil si on tient jusqu'au reset. Pas d'extrapolation avant 5 % de la fenêtre
+    /// (8 h sur une semaine) : un pic de début de fenêtre donnerait l'alarme pour rien.
+    func emptyAt(length: TimeInterval, now: Date = Date()) -> Date? {
+        guard let left = timeLeft(length: length, now: now), left <= 95,
+              utilization > 0, remaining > 0, let reset = resetsAt else { return nil }
+        let elapsed = length * (1 - left / 100)
+        let empty = now.addingTimeInterval(remaining / utilization * elapsed)
+        return empty < reset ? empty : nil
+    }
 }
 
 struct Usage: Codable {
     var fiveHour: Limit?
     var sevenDay: Limit?
-    var sevenDaySonnet: Limit?
-    var sevenDayOpus: Limit?
-    /// Type d'abonnement Claude (« max », « pro »…), pour l'en-tête de section.
+    /// Limites hebdomadaires par modèle déjà entamées (vide tant qu'elles sont à 0 %).
+    var claudeScoped: [ScopedLimit]?
+    /// Nom du forfait Claude (« Ultra », « Max », « Pro »…), pour l'en-tête de section.
     var claudePlan: String?
     /// Coût API équivalent Claude dépensé aujourd'hui (ccusage). Sur abonnement c'est
     /// une « valeur consommée », pas une dépense réelle facturée.
@@ -810,18 +865,16 @@ struct Usage: Codable {
     var todayOutput: Double?
     var todayCacheWrite: Double?
     var todayCacheRead: Double?
+    var claudeCosts: TokenCosts?
     /// Codex (OpenAI), via `ccusage codex` — coût + tokens du jour.
     var codexTodayCost: Double?
     var codexTodayTokens: Double?
-    /// Ventilation Codex par type de token. Côté OpenAI il n'y a PAS d'écriture de
-    /// cache facturée : `codexTodayInput` est l'input NON caché (= inputTokens −
-    /// cachedInputTokens) et `codexTodayCacheRead` la part cachée, facturée 0,1×.
+    /// Ventilation Codex par type de token. `codexTodayInput` est l'input NON caché.
     var codexTodayInput: Double?
     var codexTodayCacheRead: Double?
     var codexTodayOutput: Double?
-    /// Multiplicateur de prix output/input du jour (6× ou 8× selon la génération du
-    /// modèle, moyenné par tokens quand plusieurs modèles ont servi).
-    var codexOutputRatio: Double?
+    var codexTodayCacheWrite: Double?
+    var codexCosts: TokenCosts?
     /// Quotas Codex (fenêtre 5 h + hebdo) lus dans les sessions du CLI Codex.
     var codexFiveHour: Limit?
     var codexSevenDay: Limit?
@@ -890,13 +943,72 @@ struct Usage: Codable {
         let parts = [todayCost, codexTodayCost].compactMap { $0 }
         return parts.isEmpty ? nil : parts.reduce(0, +)
     }
+
+    var claudeWindows: [QuotaWindow] {
+        [QuotaWindow.short(fiveHour), .weekly(sevenDay)].compactMap { $0 }
+            + (claudeScoped ?? []).compactMap { .weekly($0.limit, label: $0.name) }
+    }
+    var codexWindows: [QuotaWindow] {
+        [QuotaWindow.short(codexFiveHour), .weekly(codexSevenDay)].compactMap { $0 }
+    }
+    var ollamaWindows: [QuotaWindow] {
+        [ollamaSession.map { QuotaWindow(label: "session", limit: $0, symbol: "bolt") },
+         ollamaWeekly.map { QuotaWindow(label: I18n.t("week", "hebdo"), limit: $0) }].compactMap { $0 }
+    }
+
+    mutating func apply(_ c: Ccusage.Data) {
+        todayCost = c.todayCost; todayTokens = c.todayTokens
+        todayInput = c.todayInput; todayOutput = c.todayOutput
+        todayCacheWrite = c.todayCacheWrite; todayCacheRead = c.todayCacheRead
+        claudeCosts = c.claudeCosts
+        codexTodayCost = c.codexTodayCost; codexTodayTokens = c.codexTodayTokens
+        codexTodayInput = c.codexTodayInput; codexTodayOutput = c.codexTodayOutput
+        codexTodayCacheWrite = c.codexTodayCacheWrite; codexTodayCacheRead = c.codexTodayCacheRead
+        codexCosts = c.codexCosts
+    }
+
+    /// Quotas Claude dont l'heure de reset est passée → repartis à zéro. Codex le fait
+    /// à la lecture de ses journaux ; Claude vient du réseau, donc parfois du cache.
+    /// Renvoie vrai si quelque chose a changé.
+    mutating func freshenClaude(now: Date = Date()) -> Bool {
+        func expired(_ l: Limit?) -> Bool { l?.resetsAt.map { $0 <= now } ?? false }
+        guard expired(fiveHour) || expired(sevenDay) || (claudeScoped ?? []).contains(where: { expired($0.limit) }) else { return false }
+        fiveHour = fiveHour?.freshened(now: now)
+        sevenDay = sevenDay?.freshened(now: now)
+        claudeScoped = claudeScoped?.filter { !expired($0.limit) }
+        return true
+    }
+}
+
+/// Une fenêtre de quota prête à afficher : même source pour la barre, le menu,
+/// le widget et le mode texte.
+struct QuotaWindow {
+    let label: String
+    let limit: Limit
+    var length: TimeInterval? = nil     // nil : durée inconnue, donc pas de rythme
+    var symbol = "calendar"
+    var emptyAt: Date? { length.flatMap { limit.emptyAt(length: $0) } }
+    var timeLeft: Double? { length.flatMap { limit.timeLeft(length: $0) } }
+
+    static let fiveHours: TimeInterval = 5 * 3600
+    static let week: TimeInterval = 7 * 86_400
+    static func short(_ l: Limit?) -> QuotaWindow? {
+        l.map { QuotaWindow(label: I18n.t("5h", "5 h"), limit: $0, length: fiveHours, symbol: "hourglass") }
+    }
+    static func weekly(_ l: Limit?, label: String? = nil) -> QuotaWindow? {
+        l.map { QuotaWindow(label: label ?? I18n.t("week", "hebdo"), limit: $0, length: week) }
+    }
+}
+
+/// Limite hebdomadaire propre à un modèle (« Fable »…), en plus de la limite générale.
+struct ScopedLimit: Codable {
+    var name: String
+    var limit: Limit
 }
 
 enum FetchResult {
     case ok(Usage)
     case partial(Usage, String) // Claude indisponible, autres fournisseurs actualisés
-    case authError          // token absent / expiré → reconnecter Claude Code
-    case error(String)
 }
 
 // MARK: - Cache disque
@@ -936,6 +1048,7 @@ enum Cache {
             cached.usage.ollamaSession = nil; cached.usage.ollamaWeekly = nil
             cached.usage.ollamaError = I18n.t("Awaiting a verified reading", "En attente d'un relevé vérifié")
         }
+        _ = cached.usage.freshenClaude()
         return cached
     }
 }
@@ -1094,19 +1207,17 @@ enum Auth {
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
-    /// Réécrit le credential dans le trousseau (même item, en place).
+    /// Réécrit le credential dans le trousseau (même item, en place). Par l'API, pas par
+    /// `security … -w <json>` : un argument de commande est lisible par `ps`. Écrire est
+    /// permis à toute app (droit « encrypt » de l'item) ; relire, non : la lecture passe
+    /// donc toujours par `security`, seul à en avoir le droit avec Claude Code.
     @discardableResult
     static func writeCredential(_ obj: [String: Any]) -> Bool {
-        guard let data = try? JSONSerialization.data(withJSONObject: obj),
-              let json = String(data: data, encoding: .utf8) else { return false }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = ["add-generic-password", "-U",
-                       "-a", NSUserName(), "-s", service, "-w", json]
-        p.standardOutput = Pipe(); p.standardError = Pipe()
-        do { try p.run() } catch { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
+        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return false }
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service, kSecAttrAccount as String: NSUserName(),
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail]
+        return SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecSuccess
     }
 
     /// Access token encore valide (marge de 2 min), sinon nil.
@@ -1172,11 +1283,16 @@ enum Auth {
         return refresh(cred)
     }
 
-    /// Type d'abonnement Claude (« max », « pro »…), lu dans le trousseau.
-    static func subscriptionType() -> String? {
-        guard let cred = readCredential(),
-              let o = cred["claudeAiOauth"] as? [String: Any] else { return nil }
-        return o["subscriptionType"] as? String
+    /// Nom COMMERCIAL du forfait. Depuis le 30/10/2026, « Max 20x » s'appelle « Ultra » et
+    /// « Max 5x » simplement « Max ». Le trousseau garde « max » dans les deux cas : seul
+    /// `rateLimitTier` les distingue.
+    static func planName(_ oauth: [String: Any]) -> String? {
+        guard let type = oauth["subscriptionType"] as? String, !type.isEmpty else { return nil }
+        if type == "max", (oauth["rateLimitTier"] as? String)?.contains("max_20x") == true { return "Ultra" }
+        return type.capitalized
+    }
+    static func plan() -> String? {
+        (readCredential()?["claudeAiOauth"] as? [String: Any]).flatMap(planName)
     }
 }
 
@@ -1208,6 +1324,18 @@ enum Fetcher {
         else if let v = d["utilization"] as? Int { util = Double(v) }
         else { return nil }
         return Limit(utilization: util, resetsAt: parseDate(d["resets_at"] as? String))
+    }
+
+    /// Limites hebdo par modèle, dans `limits[]` (elles remplacent `seven_day_opus` et
+    /// `seven_day_sonnet`, toujours nuls depuis). À 0 %, elles n'apprennent rien : omises.
+    static func scoped(from any: Any?) -> [ScopedLimit] {
+        ((any as? [[String: Any]]) ?? []).compactMap { l in
+            guard l["kind"] as? String == "weekly_scoped",
+                  let used = ((l["percent_precise"] as? NSNumber) ?? (l["percent"] as? NSNumber))?.doubleValue, used > 0,
+                  let model = (l["scope"] as? [String: Any])?["model"] as? [String: Any],
+                  let name = model["display_name"] as? String else { return nil }
+            return ScopedLimit(name: name, limit: Limit(utilization: used, resetsAt: parseDate(l["resets_at"] as? String)))
+        }
     }
 
     /// Appel SYNCHRONE de l'endpoint /usage (on tourne déjà sur une file de fond).
@@ -1257,24 +1385,14 @@ enum Fetcher {
         dbg("local détectés=\(probe.detected.map { $0.rawValue }) tokens=\(String(describing: u.localTokens)) requêtes=\(String(describing: u.localRequests))")
     }
 
-    static func fetch(previous: Usage? = nil, _ completion: @escaping (FetchResult) -> Void) {        DispatchQueue.global().async {
+    static func fetch(previous: Usage? = nil, _ completion: @escaping (FetchResult) -> Void) {
+        DispatchQueue.global().async {
             func done(_ r: FetchResult) { DispatchQueue.main.async { completion(r) } }
 
             var u = previous ?? Usage()
             dbg("lecture ccusage (Claude + Codex)…")
             let c = Ccusage.read()
-            u.todayCost = c.todayCost
-            u.todayTokens = c.todayTokens
-            u.todayInput = c.todayInput
-            u.todayOutput = c.todayOutput
-            u.todayCacheWrite = c.todayCacheWrite
-            u.todayCacheRead = c.todayCacheRead
-            u.codexTodayCost = c.codexTodayCost
-            u.codexTodayTokens = c.codexTodayTokens
-            u.codexTodayInput = c.codexTodayInput
-            u.codexTodayCacheRead = c.codexTodayCacheRead
-            u.codexTodayOutput = c.codexTodayOutput
-            u.codexOutputRatio = c.codexOutputRatio
+            u.apply(c)
             dbg("ccusage coût=\(String(describing: c.todayCost)) tokens=\(String(describing: c.todayTokens)) codex=\(String(describing: c.codexTodayCost))")
 
             // Quotas Codex (5 h + hebdo), lus dans les sessions du CLI Codex.
@@ -1308,6 +1426,7 @@ enum Fetcher {
                 done(.partial(u, I18n.t("Claude session expired. Sign back in to Claude.", "Session Claude expirée. Reconnecte-toi à Claude."))); return
             }
 
+            u.claudePlan = Auth.plan() ?? u.claudePlan
             dbg("token prêt, requête /usage…")
             var (code, obj, errMsg) = callUsage(token)
 
@@ -1326,9 +1445,7 @@ enum Fetcher {
 
             u.fiveHour = limit(from: obj["five_hour"])
             u.sevenDay = limit(from: obj["seven_day"])
-            u.sevenDaySonnet = limit(from: obj["seven_day_sonnet"])
-            u.sevenDayOpus = limit(from: obj["seven_day_opus"])
-            u.claudePlan = Auth.subscriptionType()
+            u.claudeScoped = scoped(from: obj["limits"])
             done(.ok(u))
         }
     }
@@ -2132,7 +2249,7 @@ enum Ccusage {
         guard let bin = binary() else { return nil }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
-        p.arguments = args
+        p.arguments = (bin.hasSuffix("/bunx") ? ["ccusage"] : []) + args
         // ccusage est un script `#!/usr/bin/env node` : il lui faut `node` dans le PATH.
         // Lancé via LaunchAgent/`open`, le widget hérite d'un PATH minimal (/usr/bin:/bin)
         // sans Homebrew → `env node` échoue. On préfixe donc le PATH avec les dossiers
@@ -2145,10 +2262,12 @@ enum Ccusage {
         p.environment = env
         let out = Pipe()
         p.standardOutput = out
-        p.standardError = Pipe()
+        p.standardError = FileHandle.nullDevice   // un tube jamais lu, une fois plein, bloquerait ccusage
         do { try p.run() } catch { return nil }
+        let kill = DispatchWorkItem { p.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: kill)
         let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
+        p.waitUntilExit(); kill.cancel()
         guard p.terminationStatus == 0 else { return nil }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
@@ -2167,18 +2286,10 @@ enum Ccusage {
         var codexTodayInput: Double?
         var codexTodayCacheRead: Double?
         var codexTodayOutput: Double?
-        var codexOutputRatio: Double?
-    }
-
-    /// Rapport prix output/input d'un modèle OpenAI. Vérifié sur la table de prix
-    /// LiteLLM (celle qu'utilise ccusage) en juillet 2026 : sur TOUTE la famille GPT-5
-    /// le cache read vaut uniformément 0,1× l'input, mais l'output vaut 8× l'input
-    /// jusqu'à gpt-5.3 et 6× à partir de gpt-5.4. On lit donc le numéro de génération
-    /// dans le nom du modèle (« gpt-5.6-sol » → 5.6). Défaut = 6× (génération courante).
-    private static func outputRatio(model: String) -> Double {
-        guard let r = model.range(of: #"[0-9]+(\.[0-9]+)?"#, options: .regularExpression),
-              let v = Double(model[r]) else { return 6 }
-        return v < 5.4 ? 8 : 6
+        var codexTodayCacheWrite: Double?
+        // Dollars par type de token.
+        var claudeCosts: TokenCosts?
+        var codexCosts: TokenCosts?
     }
 
     private static func dayString(_ offsetDays: Double) -> String {
@@ -2191,52 +2302,72 @@ enum Ccusage {
     static func read() -> Data {
         var d = Data()
 
-        // Claude — coût + tokens du jour (coût API équivalent cumulé aujourd'hui).
         // IMPORTANT : `claude daily` (Claude SEUL), pas `daily` (= tous les agents
         // confondus, qui inclurait Codex/autres et le compterait en double).
-        if let obj = run(["claude", "daily", "--since", dayString(0), "--json"]),
-           let daily = obj["daily"] as? [[String: Any]] {
-            func sum(_ k: String) -> Double { daily.reduce(0.0) { $0 + (num($1[k]) ?? 0) } }
-            d.todayCost = sum("totalCost")
-            d.todayTokens = sum("totalTokens")
-            d.todayInput = sum("inputTokens")
-            d.todayOutput = sum("outputTokens")
-            d.todayCacheWrite = sum("cacheCreationTokens")
-            d.todayCacheRead = sum("cacheReadTokens")
-        }
-
-        // Codex (OpenAI) — coût + tokens du jour. Clé de coût = `costUSD` (≠ `totalCost`
-        // côté Claude). Sous-commande absente sur les vieilles ccusage → champs nil.
+        if let obj = run(["claude", "daily", "--since", dayString(0), "--json", "--breakdown"]) { addClaude(obj, to: &d) }
+        // Sous-commande absente sur les vieilles ccusage → champs nil.
         // Runs `--ephemeral` compris (cf. `codexHomes`).
         if let obj = run(["codex", "daily", "--since", dayString(0), "--json"],
-                         extraEnv: ["CODEX_HOME": codexHomes()]),
-           let daily = obj["daily"] as? [[String: Any]] {
-            func sum(_ k: String) -> Double { daily.reduce(0.0) { $0 + (num($1[k]) ?? 0) } }
-            d.codexTodayCost = sum("costUSD")
-            d.codexTodayTokens = sum("totalTokens")
-            // `cachedInputTokens` = du cache READ : ccusage le lit comme
-            // `cached_input_tokens ?? cache_read_input_tokens` et le tarife au
-            // `cache_read_input_token_cost`. C'est un SOUS-ENSEMBLE de `inputTokens`
-            // (vérifié : totalTokens == inputTokens + outputTokens) → l'input facturé
-            // plein tarif est la différence. Idem `reasoningOutputTokens` ⊂
-            // `outputTokens` : déjà compté, on ne l'ajoute pas.
-            let cached = sum("cachedInputTokens")
-            d.codexTodayCacheRead = cached
-            d.codexTodayInput = max(0, sum("inputTokens") - cached)
-            d.codexTodayOutput = sum("outputTokens")
-            // Multiplicateur output moyen, pondéré par les tokens de sortie de chaque
-            // modèle utilisé aujourd'hui (une journée peut en mêler plusieurs).
-            var wsum = 0.0, tsum = 0.0
-            for day in daily {
-                for (model, v) in (day["models"] as? [String: Any]) ?? [:] {
-                    let o = num((v as? [String: Any])?["outputTokens"]) ?? 0
-                    wsum += o * outputRatio(model: model); tsum += o
-                }
-            }
-            d.codexOutputRatio = tsum > 0 ? wsum / tsum : nil
-        }
-
+                         extraEnv: ["CODEX_HOME": codexHomes()]) { addCodex(obj, to: &d) }
         return d
+    }
+
+    /// Claude : coût API équivalent et tokens du jour, ventilés modèle par modèle (chacun
+    /// a son propre tarif de cache lu).
+    static func addClaude(_ obj: [String: Any], to d: inout Data) {
+        guard let daily = obj["daily"] as? [[String: Any]] else { return }
+        func sum(_ k: String) -> Double { daily.reduce(0.0) { $0 + (num($1[k]) ?? 0) } }
+        d.todayCost = sum("totalCost")
+        d.todayTokens = sum("totalTokens")
+        d.todayInput = sum("inputTokens")
+        d.todayOutput = sum("outputTokens")
+        d.todayCacheWrite = sum("cacheCreationTokens")
+        d.todayCacheRead = sum("cacheReadTokens")
+        var costs = TokenCosts()
+        for m in daily.flatMap({ $0["modelBreakdowns"] as? [[String: Any]] ?? [] }) {
+            func n(_ k: String) -> Double { num(m[k]) ?? 0 }
+            // `cacheCreation1hTokens` : ccusage ≥ 20.0.49. Plus ancienne, elle tarifait
+            // tout le cache écrit à 1,25× : le même poids redonne donc bien SON total.
+            let write = n("cacheCreationTokens"), hour = n("cacheCreation1hTokens")
+            costs.add(cost: n("cost"), input: n("inputTokens"), output: n("outputTokens") * 5,
+                      cacheWrite: (write - hour) * 1.25 + hour * 2,
+                      cacheRead: n("cacheReadTokens") * PriceRatio.claudeCacheRead(m["modelName"] as? String ?? ""))
+        }
+        d.claudeCosts = costs
+    }
+
+    /// Codex : clé de coût `costUSD` (≠ `totalCost` côté Claude). Deux formats :
+    ///  - ccusage < 20 : `cachedInputTokens` est un SOUS-ENSEMBLE de `inputTokens` ;
+    ///  - ccusage ≥ 20 : `inputTokens` est déjà net, à côté de `cacheReadTokens` et
+    ///    `cacheCreationTokens`.
+    /// `reasoningOutputTokens` ⊂ `outputTokens` : déjà compté.
+    static func addCodex(_ obj: [String: Any], to d: inout Data) {
+        guard let daily = obj["daily"] as? [[String: Any]] else { return }
+        func tokens(_ m: [String: Any]) -> (input: Double, output: Double, write: Double, read: Double) {
+            let input = num(m["inputTokens"]) ?? 0, output = num(m["outputTokens"]) ?? 0
+            if let cached = num(m["cachedInputTokens"]) { return (max(0, input - cached), output, 0, cached) }
+            return (input, output, num(m["cacheCreationTokens"]) ?? 0, num(m["cacheReadTokens"]) ?? 0)
+        }
+        let days = daily.map(tokens)
+        d.codexTodayCost = daily.reduce(0.0) { $0 + (num($1["costUSD"]) ?? 0) }
+        d.codexTodayTokens = daily.reduce(0.0) { $0 + (num($1["totalTokens"]) ?? 0) }
+        d.codexTodayInput = days.reduce(0) { $0 + $1.input }
+        d.codexTodayOutput = days.reduce(0) { $0 + $1.output }
+        d.codexTodayCacheWrite = days.reduce(0) { $0 + $1.write }
+        d.codexTodayCacheRead = days.reduce(0) { $0 + $1.read }
+        var costs = TokenCosts()
+        for day in daily {
+            // ponytail: ccusage ne donne qu'un coût par JOUR, pas par modèle : tous pèsent
+            // comme s'ils avaient le même prix d'input. Exact à un modèle, approché à
+            // plusieurs ; à reprendre avec `modelBreakdowns` (rapport unifié de ccusage 20).
+            var w = (i: 0.0, o: 0.0, w: 0.0, r: 0.0)
+            for (model, v) in (day["models"] as? [String: [String: Any]]) ?? [:] {
+                let t = tokens(v), ratio = PriceRatio.openAI(model)
+                w.i += t.input; w.o += t.output * ratio.output; w.w += t.write * 1.25; w.r += t.read * ratio.cacheRead
+            }
+            costs.add(cost: num(day["costUSD"]) ?? 0, input: w.i, output: w.o, cacheWrite: w.w, cacheRead: w.r)
+        }
+        d.codexCosts = costs
     }
 }
 
@@ -2382,17 +2513,6 @@ enum CodexLimits {
         return f.date(from: s)?.timeIntervalSince1970
     }
 
-    /// Une fenêtre dont l'heure de reset connue est déjà passée a FORCÉMENT été
-    /// réinitialisée (le serveur applique le reset à l'heure dite, que Codex ait tourné
-    /// ou non pendant ce temps) : on l'affiche à 0 % plutôt que de garder le vieux relevé,
-    /// qui deviendrait trompeur — barre encore proche de la limite, ligne « reset … »
-    /// figée sur « maintenant » indéfiniment. Le prochain reset est inconnu tant qu'un
-    /// nouvel appel Codex ne l'a pas redonné, d'où `resetsAt: nil`.
-    private static func freshened(_ limit: Limit?, now: Date) -> Limit? {
-        guard let l = limit, let r = l.resetsAt, r <= now else { return limit }
-        return Limit(utilization: 0, resetsAt: nil)
-    }
-
     static func read(now: Date = Date()) -> Snapshot {
         var readings: [Reading] = []
         for url in recentSessionFiles(8) { readings += cliReadings(url) }   // source CLI
@@ -2406,8 +2526,8 @@ enum CodexLimits {
         if let ref = readings
             .filter({ $0.fiveHourUsed != nil || $0.weeklyUsed != nil })
             .max(by: { $0.epoch < $1.epoch }) {
-            snap.fiveHour = freshened(ref.fiveHourUsed.map { Limit(utilization: $0, resetsAt: ref.fiveHourReset) }, now: now)
-            snap.sevenDay = freshened(ref.weeklyUsed.map { Limit(utilization: $0, resetsAt: ref.weeklyReset) }, now: now)
+            snap.fiveHour = ref.fiveHourUsed.map { Limit(utilization: $0, resetsAt: ref.fiveHourReset).freshened(now: now) }
+            snap.sevenDay = ref.weeklyUsed.map { Limit(utilization: $0, resetsAt: ref.weeklyReset).freshened(now: now) }
             snap.asOf = Date(timeIntervalSince1970: ref.epoch)
         }
         snap.plan = readings.filter { $0.plan != nil }.max(by: { $0.epoch < $1.epoch })?.plan
@@ -2419,13 +2539,16 @@ enum CodexLimits {
 
 enum UI {
 
-    /// Format compact : 1 234 567 → « 1,2 M », 3 900 000 000 → « 3,90 Md ».
+    /// Format compact : 1 234 567 → « 1 M », 3 900 000 000 → « 3,90 Md » (« 3.90 B » en anglais).
     static func humanTokens(_ n: Double) -> String {
-        if n >= 1e9 { return String(format: "%.2f", n / 1e9).replacingOccurrences(of: ".", with: ",") + " Md" }
+        if n >= 1e9 { return String(format: "%.2f", locale: I18n.locale, n / 1e9) + I18n.t(" B", " Md") }
         if n >= 1e6 { return String(format: "%.0f", n / 1e6) + " M" }
         if n >= 1e3 { return String(format: "%.0f", n / 1e3) + " k" }
         return String(format: "%.0f", n)
     }
+
+    /// « 59 % » en français (espace insécable), « 59% » en anglais.
+    static func pct(_ v: Double) -> String { String(format: "%.0f", v) + I18n.t("%", "\u{A0}%") }
 
     /// Temps restant avant qu'un modèle local soit déchargé de la mémoire.
     /// Ollama renvoie une date à des siècles pour `keep_alive: -1` → « ∞ ».
@@ -2439,10 +2562,10 @@ enum UI {
         return "⏳ \(left) s"
     }
 
-    /// Durée écoulée compacte : « 42 s », « 7 min », « 10 h 53 », « 2 j 4 h ».
+    /// Durée compacte (écoulée ou restante) : « 42 s », « 7 min », « 10 h 53 », « 2 j 4 h ».
     static func elapsed(_ s: Double) -> String {
         let t = Int(max(0, s))
-        if t >= 86_400 { return "\(t / 86_400) j \((t % 86_400) / 3600) h" }
+        if t >= 86_400 { return "\(t / 86_400) " + I18n.t("d", "j") + " \((t % 86_400) / 3600) h" }
         if t >= 3600 { return String(format: "%d h %02d", t / 3600, (t % 3600) / 60) }
         if t >= 60 { return "\(t / 60) min" }
         return "\(t) s"
@@ -2452,17 +2575,11 @@ enum UI {
         "$" + String(format: "%.\(decimals)f", c)
     }
 
-    /// Fraction du jour LOCAL déjà écoulée (0–1), bornée pour éviter une division
-    /// par ~0 en tout début de journée.
-    static func dayFraction(now: Date = Date()) -> Double {
-        let start = Calendar.current.startOfDay(for: now)
-        let f = now.timeIntervalSince(start) / 86_400
-        return min(1, max(0.02, f))   // plancher ~30 min : pas de projection délirante à minuit
-    }
-
-    /// Projette le coût de fin de journée au rythme observé jusqu'ici.
-    static func projectedCost(spentSoFar: Double, now: Date = Date()) -> Double {
-        spentSoFar / dayFraction(now: now)
+    /// Coût de fin de journée au rythme observé depuis minuit. Rien avant 2 h du matin :
+    /// 20 $ dépensés à 0 h 18 donneraient « ≈ $1600 à minuit ».
+    static func projectedCost(spentSoFar: Double, now: Date = Date()) -> Double? {
+        let elapsed = now.timeIntervalSince(Calendar.current.startOfDay(for: now))
+        return elapsed < 7200 ? nil : spentSoFar * max(1, 86_400 / elapsed)
     }
 
     /// Ancienneté relative d'une date passée : « à l'instant », « il y a 8 min »,
@@ -2476,19 +2593,42 @@ enum UI {
         return I18n.t("\(hm) ago", "il y a \(hm)")
     }
 
-    /// Couleur dans le menu déroulant : vert si marge, orange/rouge sinon.
+    /// Seuils communs à la barre, au menu et au widget : ceux que publie l'API d'usage
+    /// (`meter` : alerte à 75 % consommés, critique à 90 %).
     static func color(forRemaining r: Double) -> NSColor {
-        if r < 15 { return .systemRed }
-        if r < 35 { return .systemOrange }
-        return .systemGreen
+        r <= 10 ? .systemRed : r <= 25 ? .systemOrange : .systemGreen
     }
 
-    /// Couleur dans la BARRE DE MENUS : monochrome système (s'adapte clair/sombre)
-    /// quand tout va bien, et ne se colore qu'en cas d'alerte. Évite l'effet « tache ».
-    static func barColor(forRemaining r: Double) -> NSColor {
-        if r < 15 { return .systemRed }
-        if r < 35 { return .systemOrange }
-        return .labelColor
+    /// Texte : neutre quand tout va bien, coloré seulement en alerte. Teintes plus
+    /// contrastées que `systemOrange` / `systemRed`, illisibles en petit sur fond clair.
+    static func textColor(forRemaining r: Double) -> NSColor {
+        r <= 10 ? critical : r <= 25 ? warning : .labelColor
+    }
+    /// Gris des lignes du menu. Pas `secondaryLabelColor` : prévu pour la transparence des
+    /// menus, il sort presque noir sur les lignes qui contiennent aussi une image.
+    static let secondary = NSColor(name: nil) { a in
+        a.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.68) : NSColor(white: 0, alpha: 0.62)
+    }
+    static let warning = dynamic(light: 0xA84A00, dark: 0xFFB340)
+    static let critical = dynamic(light: 0xC4161C, dark: 0xFF6B62)
+    private static func dynamic(light: Int, dark: Int) -> NSColor {
+        NSColor(name: nil) { a in
+            let v = a.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: CGFloat(v >> 16) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+        }
+    }
+
+    /// « À ce rythme : vide jeu. 31 vers 17 h ». À moins d'un jour, l'heure est précise.
+    static func paceText(_ empty: Date, now: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.locale = I18n.locale
+        if empty.timeIntervalSince(now) < 86_400 {
+            f.dateFormat = "HH:mm"
+            let day = Calendar.current.isDate(empty, inSameDayAs: now) ? "" : I18n.t("tomorrow ", "demain ")
+            return I18n.t("At this pace: empty \(day)at ", "À ce rythme : vide \(day)à ") + f.string(from: empty)
+        }
+        f.dateFormat = I18n.t("EEE d 'around' HH:00", "EEE d 'vers' H 'h'")
+        return I18n.t("At this pace: empty ", "À ce rythme : vide ") + f.string(from: empty)
     }
 
     /// Barre de progression texte : la portion pleine = ce qu'il RESTE.
@@ -2516,11 +2656,8 @@ enum UI {
             day = df.string(from: d)
         }
 
-        let mins = Int(d.timeIntervalSinceNow / 60)
-        let rel: String
-        if mins <= 0 { rel = I18n.t("now", "imminent") }
-        else if mins < 60 { rel = I18n.t("in \(mins) min", "dans \(mins) min") }
-        else { let s = "\(mins / 60) h \(String(format: "%02d", mins % 60))"; rel = I18n.t("in \(s)", "dans \(s)") }
+        let left = d.timeIntervalSinceNow
+        let rel = left < 60 ? I18n.t("now", "imminent") : I18n.t("in ", "dans ") + elapsed(left)
         return I18n.t("resets \(day) · \(rel)", "reset \(day) · \(rel)")
     }
 }
@@ -2529,15 +2666,19 @@ enum UI {
 
 /// Logos téléchargés et embarqués : aucun chargement réseau dans l'interface.
 enum ProviderIcons {
+    /// Fichier embarqué ou, à défaut, symbole système. Tout est teinté à la couleur du
+    /// texte (les logos Codex et OpenRouter sont noirs), sauf Claude, qui a sa couleur.
     static func image(_ id: String, size: CGFloat = 16, appearance: NSAppearance? = nil) -> NSImage? {
-        let files = ["claude": "claude.ico", "codex": "codex.png", "ollama": "ollama.png", "openrouter": "openrouter.png"]
-        guard let file = files[id] else {
-            return NSImage(systemSymbolName: id == "local" ? "desktopcomputer" : "network", accessibilityDescription: nil)
-        }
+        let files = ["claude": "claude.ico", "codex": "codex.png", "openrouter": "openrouter.png"]
+        let symbols = ["ollama": "cloud", "alibaba": "cloud", "local": "desktopcomputer", "switches": "arrow.left.arrow.right"]
         let directories = [Bundle.main.resourceURL?.appendingPathComponent("ProviderIcons"),
                            URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("ProviderIcons")]
         // `.lazy` : sans lui, la copie des sources (~/Documents) était lue aussi → demande d'accès macOS bloquant le lancement.
-        guard let source = directories.lazy.compactMap({ $0 }).compactMap({ NSImage(contentsOf: $0.appendingPathComponent(file)) }).first else { return nil }
+        let logo = files[id].flatMap { file in
+            directories.lazy.compactMap({ $0 }).compactMap({ NSImage(contentsOf: $0.appendingPathComponent(file)) }).first
+        }
+        guard let source = logo ?? NSImage(systemSymbolName: symbols[id] ?? "network", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: size, weight: .medium)) else { return nil }
         let image = NSImage(size: NSSize(width: size, height: size))
         let draw = {
             image.lockFocus()
@@ -2545,7 +2686,7 @@ enum ProviderIcons {
             let rect = NSRect(x: (size - source.size.width * scale) / 2, y: (size - source.size.height * scale) / 2,
                               width: source.size.width * scale, height: source.size.height * scale)
             source.draw(in: rect)
-            if id == "codex" || id == "openrouter" {
+            if id != "claude" {
                 NSColor.labelColor.setFill()
                 NSRect(x: 0, y: 0, width: size, height: size).fill(using: .sourceIn)
             }
@@ -2639,7 +2780,7 @@ final class PrefCard: NSView {
         layer?.cornerRadius = 8; layer?.borderWidth = 0.5
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = fill.cgColor
-            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+            layer?.borderColor = NSColor.separatorColor.cgColor
         }
     }
 }
@@ -2692,8 +2833,15 @@ final class MenuPreviewDocument: NSView {
                 }
                 let field = NSTextField(labelWithString: title)
                 field.font = NSFont.menuFont(ofSize: 13)
+                if let rich = item.attributedTitle { field.attributedStringValue = rich }
                 field.frame = NSRect(x: 24, y: y + 3, width: width - 48, height: 20)
                 addSubview(field)
+                if !item.keyEquivalent.isEmpty {
+                    let key = NSTextField(labelWithString: "⌘" + item.keyEquivalent.uppercased())
+                    key.font = field.font; key.textColor = .secondaryLabelColor; key.alignment = .right
+                    key.frame = NSRect(x: width - 64, y: y + 3, width: 40, height: 20)
+                    addSubview(key)
+                }
                 y += 26
             }
         }
@@ -2722,6 +2870,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastFetchAt: Date?
     var nextAllowedFetch: Date?   // backoff : pas de fetch auto avant cette date
     var backoff: TimeInterval = 0
+    var fetching = false
+    /// Incident Claude en cours, gardé jusqu'au prochain relevé réussi : le menu est
+    /// reconstruit chaque minute, un avis passé en argument disparaissait aussitôt.
+    var claudeNotice: String?
     var appearanceObs: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -2748,7 +2900,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Comptage local automatique, y compris si une ancienne préférence le désactivait.
         LocalCounter.shared.apply(enabled: true)        // Re-teinte les icônes quand la barre bascule clair ↔ sombre.
         appearanceObs = statusItem.button?.observe(\.effectiveAppearance) { [weak self] _, _ in
-            if let u = self?.lastUsage { self?.updateTitle(u) }
+            guard let self, let u = self.lastUsage else { return }
+            self.updateTitle(u)
+            if !self.menuOpen { self.rebuildMenu(usage: u) }   // logos teintés selon l'apparence
         }
         refresh()
         // Cadence douce : l'endpoint /usage renvoie 429 sur appels rapprochés, et les
@@ -2762,8 +2916,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // notifier « ton quota est reparti » à l'heure dite même si tu n'utilises rien
         // et même hors ligne. Bon marché → toutes les 60 s.
         resetTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            if let u = self?.lastUsage { ResetWatcher.process(u) }
-            self?.refreshCodexLimits()
+            guard let self else { return }
+            if var u = self.lastUsage {
+                ResetWatcher.process(u)
+                if u.freshenClaude() {
+                    self.lastUsage = u
+                    WidgetFeed.publish(u, updated: self.lastUpdate ?? Date())
+                    self.updateTitle(u)
+                    if self.menuOpen { self.pendingLocalRebuild = true } else { self.rebuildMenu(usage: u) }
+                }
+            }
+            self.refreshCodexLimits()
         }
         // Partie locale (TTL, GPU) : relevé léger (~0,15 s) pour que le menu s'ouvre à jour.
         localTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
@@ -2855,7 +3018,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Relit SEULEMENT la partie locale (Ollama / LM Studio / GPU, sans réseau sortant).
     func refreshLocal() {
-        guard var u = lastUsage, !localProbing else { return }
+        guard ContentPref.visible("local") || ContentPref.visible("switches"),
+              var u = lastUsage, !localProbing else { return }
         localProbing = true
         DispatchQueue.global(qos: .userInitiated).async {
             u.localDetected = nil; u.localLoaded = nil; u.localExpiry = nil
@@ -2893,22 +3057,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func doRefresh(force: Bool) {
         refreshAddedProviders(force: force)
         let now = Date()
+        // Un relevé en cours suffit. Au-delà de 3 min (délais réseau et ccusage dépassés),
+        // il est tenu pour perdu.
+        if fetching, let lf = lastFetchAt, now.timeIntervalSince(lf) < 180 { return }
         if !force {
             // Chiffres encore frais → on n'appelle PAS le réseau, on garde l'affichage.
-            if let last = lastUpdate, now.timeIntervalSince(last) < freshFor,
-               lastUsage?.ollamaError == nil { return }
+            if let last = lastUpdate, now.timeIntervalSince(last) < freshFor { return }
             // Backoff : pas de fetch auto tant que la fenêtre de réessai n'est pas passée.
             if let next = nextAllowedFetch, now < next { return }
             // Garde-fou : deux déclencheurs quasi simultanés (lancement + ouverture).
             if let lf = lastFetchAt, now.timeIntervalSince(lf) < 15 { return }
         }
         lastFetchAt = now
+        fetching = true
         Fetcher.fetch(previous: lastUsage) { [weak self] result in
             guard let self = self else { return }
+            self.fetching = false
             switch result {
             case .ok(let usage):
                 self.backoff = 0
                 self.nextAllowedFetch = nil
+                self.claudeNotice = nil
                 self.lastUsage = usage
                 self.lastUpdate = Date()
                 Cache.save(usage, at: self.lastUpdate!)
@@ -2917,54 +3086,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.updateTitle(usage)
                 self.rebuildMenu(usage: usage)
             case .partial(let usage, let message):
+                // Backoff exponentiel : 1, 2, 4… min, plafonné à 30 min.
                 self.backoff = self.backoff == 0 ? 60 : min(self.backoff * 2, 1800)
                 self.nextAllowedFetch = Date().addingTimeInterval(self.backoff)
+                // Un 429 (appels trop rapprochés) est BÉNIN : l'âge des chiffres, à côté de
+                // « Rafraîchir », suffit. Seul un vrai souci est signalé.
+                self.claudeNotice = message.contains("429") ? nil : I18n.t("Claude: \(message)", "Claude : \(message)")
                 self.lastUsage = usage
                 // Ne rajeunit pas les quotas Claude conservés depuis le cache.
                 Cache.save(usage, at: self.lastUpdate ?? Date())
                 ResetWatcher.process(usage)
                 WidgetFeed.publish(usage, updated: self.lastUpdate ?? Date())
                 self.updateTitle(usage)
-                self.rebuildMenu(usage: usage, noticeMessage: I18n.t(
-                    "Claude: \(message)", "Claude : \(message)"))
-            case .authError:
-                self.statusItem.button?.attributedTitle = NSAttributedString(
-                    string: "⚠︎ Claude",
-                    attributes: [.foregroundColor: NSColor.systemRed])
-                self.rebuildMenu(errorMessage: I18n.t(
-                    "Claude session expired.\nSign back in to Claude (Desktop, or run `claude` once):\nthe widget will then refresh the token on its own.",
-                    "Session Claude expirée.\nReconnecte-toi à Claude (Desktop ou `claude` une fois) :\nle widget re-rafraîchira ensuite le token tout seul."))
-            case .error(let msg):
-                let is429 = msg.contains("429")
-                // Backoff exponentiel : 1, 2, 4… min, plafonné à 30 min. Évite de
-                // marteler l'endpoint quand il rate-limite (et de creuser le 429).
-                self.backoff = self.backoff == 0 ? 60 : min(self.backoff * 2, 1800)
-                self.nextAllowedFetch = Date().addingTimeInterval(self.backoff)
-                if let last = self.lastUsage {
-                    // On garde les derniers chiffres connus. Un 429 (polling trop
-                    // rapproché) est BÉNIN → aucune alerte : la fraîcheur est déjà
-                    // indiquée en pied de menu (« Mis à jour il y a X min »). Seul un
-                    // vrai souci réseau est signalé.
-                    self.rebuildMenu(usage: last,
-                                     noticeMessage: is429 ? nil : I18n.t("Offline: \(msg)", "Hors ligne : \(msg)"))
-                } else {
-                    // Aucune donnée API encore : on affiche au moins le coût du jour
-                    // (ccusage, hors-ligne) le temps que les quotas redeviennent dispo.
-                    DispatchQueue.global().async {
-                        let cost = Ccusage.read().todayCost
-                        DispatchQueue.main.async {
-                            var u = Usage()
-                            u.todayCost = cost
-                            self.updateTitle(u)
-                            let notice = is429
-                                ? I18n.t("Refreshing figures…", "Chiffres en cours d’actualisation…")
-                                : I18n.t("Offline: \(msg)", "Hors ligne : \(msg)")
-                            self.rebuildMenu(
-                                errorMessage: notice + "\n" + I18n.t("Quotas unavailable right now.", "Quotas indisponibles pour l’instant."),
-                                offlineCost: cost)
-                        }
-                    }
-                }
+                self.rebuildMenu(usage: usage)
             }
         }
     }
@@ -2974,14 +3108,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Icône SF Symbol monochrome, teintée à la couleur voulue et résolue pour
     /// l'apparence courante de la barre (donc blanche en barre sombre, etc.).
     private func iconImage(_ name: String, color: NSColor, appearance: NSAppearance) -> NSImage? {
-        var resolved = color
+        // Monochrome puis teinté : en palette, les symboles à plusieurs couches (calendrier)
+        // sortent à demi transparents.
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold).applying(.preferringMonochrome())
+        guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) else { return nil }
+        let image = NSImage(size: symbol.size)
         appearance.performAsCurrentDrawingAppearance {
-            resolved = color.usingColorSpace(.deviceRGB) ?? color
+            image.lockFocus()
+            let rect = NSRect(origin: .zero, size: symbol.size)
+            symbol.draw(in: rect)
+            color.setFill()
+            rect.fill(using: .sourceIn)
+            image.unlockFocus()
         }
-        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [resolved]))
-        return NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(cfg)
+        return image
     }
 
     func updateTitle(_ usage: Usage) {
@@ -2997,9 +3137,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                let limit = r?.dailyRequestLimit, limit > 0 {
                 remaining = max(0, min(100, requests / limit * 100))
             }
-            let value = remaining.map { String(format: "%.0f%%", $0) }
+            let value = remaining.map { UI.pct($0) }
                 ?? r?.dailyCost.map { UI.humanCost($0, decimals: 2) } ?? "—"
-            let color = r?.error == nil ? UI.barColor(forRemaining: remaining ?? 100) : .systemRed
+            let color = r?.error == nil ? UI.textColor(forRemaining: remaining ?? 100) : UI.critical
             let title = NSMutableAttributedString()
             if provider.openRouter,
                let image = iconImage("calendar", color: color, appearance: appearance) {
@@ -3017,65 +3157,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let s = NSMutableAttributedString()
 
-        func segment(symbol: String, fallback: String, limit: Limit?) {
-            let rem = limit?.remaining ?? 100
-            let color = UI.barColor(forRemaining: rem)
-            if let img = iconImage(symbol, color: color, appearance: appearance) {
-                let att = NSTextAttachment()
-                att.image = img
-                let h = img.size.height
-                att.bounds = CGRect(x: 0, y: (mono.capHeight - h) / 2,
-                                    width: img.size.width, height: h)
-                s.append(NSAttributedString(attachment: att))
-                s.append(NSAttributedString(string: " ", attributes: [.font: mono]))
-            } else {
-                s.append(NSAttributedString(string: fallback + " ",
+        /// Une icône et un pourcentage par fenêtre. Une fenêtre absente (Ultra n'a pas de
+        /// limite 5 h) ne s'affiche pas ; sans aucune donnée, un seul « — ».
+        func segments(_ windows: [QuotaWindow]) {
+            let shown: [(symbol: String, remaining: Double?)] = windows.isEmpty
+                ? [("calendar", nil)] : windows.map { ($0.symbol, $0.limit.remaining) }
+            for (i, w) in shown.enumerated() {
+                if i > 0 { s.append(NSAttributedString(string: "   ", attributes: [.font: mono])) }
+                let color = UI.textColor(forRemaining: w.remaining ?? 100)
+                if let img = iconImage(w.symbol, color: color, appearance: appearance) {
+                    let att = NSTextAttachment()
+                    att.image = img
+                    att.bounds = CGRect(x: 0, y: (mono.capHeight - img.size.height) / 2,
+                                        width: img.size.width, height: img.size.height)
+                    s.append(NSAttributedString(attachment: att))
+                    s.append(NSAttributedString(string: " ", attributes: [.font: mono]))
+                }
+                s.append(NSAttributedString(string: w.remaining.map { UI.pct($0) } ?? "—",
                     attributes: [.font: mono, .foregroundColor: color]))
             }
-            let txt = limit != nil ? String(format: "%.0f%%", rem) : "—"
-            s.append(NSAttributedString(string: txt,
-                attributes: [.font: mono, .foregroundColor: color]))
         }
 
-        func gap() { s.append(NSAttributedString(string: "   ", attributes: [.font: mono])) }
-
-        func claudeSegments() {
-            segment(symbol: "hourglass", fallback: "5h", limit: usage.fiveHour)
-            gap()
-            segment(symbol: "calendar", fallback: "7j", limit: usage.sevenDay)
-        }
-        func codexSegments() {
-            if let f = usage.codexFiveHour {          // Affiche la fenêtre courte quand elle existe,
-                segment(symbol: "hourglass", fallback: "5h", limit: f)
-                gap()
-            }
-            segment(symbol: "calendar", fallback: "7j", limit: usage.codexSevenDay)
-        }
-
-        // Fournisseur choisi (menu « Menu bar »). Le coût suit le même fournisseur
+        // Fournisseur choisi dans les Réglages. Le coût suit le même fournisseur
         // pour que toute la barre parle de la même chose ; en mode cumul c'est le
         // total, cohérent avec le pied du menu déroulant.
         let cost: Double?
         switch BarPref.current {
         case .claude:
-            claudeSegments()
+            // La barre ne montre que la limite générale : celles par modèle restent au menu.
+            segments([QuotaWindow.short(usage.fiveHour), QuotaWindow.weekly(usage.sevenDay)].compactMap { $0 })
             cost = usage.todayCost
         case .codex:
-            codexSegments()
+            segments(usage.codexWindows)
             cost = usage.codexTodayCost
         case .ollama:
             if usage.ollamaAlert != nil || usage.ollamaError != nil {
-                s.append(NSAttributedString(string: usage.ollamaAlert != nil ? "Ollama ⛔" : "Ollama ⚠︎", attributes: [.font: mono, .foregroundColor: NSColor.secondaryLabelColor]))
+                s.append(NSAttributedString(string: usage.ollamaAlert != nil ? "Ollama ⛔" : "Ollama ⚠︎", attributes: [.font: mono, .foregroundColor: UI.secondary]))
                 cost = nil
                 break
             }
             // Le coût Ollama porte sur 4 semaines, pas sur la journée : on n'en met
             // AUCUN dans la barre, qui parle du jour partout ailleurs.
-            if usage.ollamaSession != nil {
-                segment(symbol: "bolt", fallback: "ses", limit: usage.ollamaSession)
-                gap()
-            }
-            segment(symbol: "calendar", fallback: "7j", limit: usage.ollamaWeekly)
+            segments(usage.ollamaWindows)
             cost = nil
         case .total:
             cost = usage.totalTodayCost   // pas de quotas : seul l'argent s'additionne
@@ -3088,7 +3211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Mode cumul sans ccusage : sans ce repli la barre serait VIDE, donc le
             // widget invisible et impossible à rouvrir pour changer d'option.
             s.append(NSAttributedString(string: "$—",
-                attributes: [.font: mono, .foregroundColor: NSColor.secondaryLabelColor]))
+                attributes: [.font: mono, .foregroundColor: UI.secondary]))
         }
         button.attributedTitle = s
     }
@@ -3113,9 +3236,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                            options: [.usesLineFragmentOrigin, .usesFontLeading])
             field.frame.size = NSSize(width: wrapWidth, height: ceil(bounds.height) + 2)
         }
-        let width = max(CGFloat(236), field.frame.width + indent + 18)
+        let width = max(menuInset * 2 + menuWidth, field.frame.width + indent + 14)
         // Resserre les lignes du mode compact, y compris dans l’aperçu des préférences.
-        let verticalInset: CGFloat = DetailedMenuStyle.current == .compact ? 1 : 3
+        let verticalInset: CGFloat = DetailedMenuStyle.current == .compact ? 2 : 3
         let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: field.frame.height + verticalInset * 2))
         field.frame.origin = NSPoint(x: indent, y: verticalInset)
         container.addSubview(field)
@@ -3124,145 +3247,143 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
-    // MARK: Design « compact rows » (A)
+    // MARK: Lignes du menu
 
-    /// Barre de progression fine et arrondie, dessinée en image (portion pleine = ce
-    /// qu'il RESTE), teintée `color`. Rasterisée à chaque reconstruction du menu.
-    private func barImage(remaining: Double, color: NSColor, width: CGFloat = 150, height: CGFloat = 6) -> NSImage {
-        let img = NSImage(size: NSSize(width: width, height: height))
-        img.lockFocus()
-        let rad = height / 2
-        NSColor.tertiaryLabelColor.withAlphaComponent(0.28).setFill()
-        NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: width, height: height), xRadius: rad, yRadius: rad).fill()
-        let w = CGFloat(max(0, min(100, remaining)) / 100.0) * width
-        if w > 0.5 {
-            color.setFill()
-            NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: max(height, w), height: height), xRadius: rad, yRadius: rad).fill()
-        }
-        img.unlockFocus()
-        return img
+    /// Marge et largeur utile : toutes les colonnes se calent dessus, dans tous les modes.
+    private let menuInset: CGFloat = 16
+    private let menuWidth: CGFloat = 270
+
+    private func small(_ s: String, color: NSColor = UI.secondary, weight: NSFont.Weight = .regular) -> NSAttributedString {
+        NSAttributedString(string: s, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: weight), .foregroundColor: color])
     }
 
-    private func barAttachment(remaining: Double, color: NSColor, width: CGFloat = 150) -> NSAttributedString {
-        let att = NSTextAttachment()
-        att.image = barImage(remaining: remaining, color: color, width: width, height: 6)
-        att.bounds = CGRect(x: 0, y: 1, width: width, height: 6)
-        return NSAttributedString(attachment: att)
-    }
-
-    /// Petite icône SF Symbol (teinte secondaire), en pièce jointe de texte.
-    private func rowIcon(_ name: String) -> NSAttributedString {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [.secondaryLabelColor]))
-        guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(cfg) else { return NSAttributedString(string: "") }
-        let att = NSTextAttachment(); att.image = img
-        att.bounds = CGRect(x: 0, y: -2, width: img.size.width, height: img.size.height)
-        return NSAttributedString(attachment: att)
-    }
-
-    /// En-tête d'un fournisseur : nom (gras) à gauche, coût du jour (discret) à droite.
-    /// Colonne des montants, à 236 points de l'origine de la ligne (indent de 16).
-    /// Mode compact : colonnes fixes (origines : quota 16 pt, en-têtes 20 pt). Libellé (icône + « session »)
-    /// à 62 pt, barre de 64 pt, « % » aligné à droite à 162 pt, puis « ↻ dans … » collé à droite
-    /// (aligné à droite, donc un reset plus long ne décale rien). Les montants se calent sur ce même bord.
-    private var compactResetRight: CGFloat {
-        let sample = NSAttributedString(string: I18n.t("↻ in 130 h 41", "↻ dans 130 h 41"),
-                                        attributes: [.font: NSFont.systemFont(ofSize: 10)])
-        return ceil(162 + 8 + sample.size().width)
-    }
-    private var rightTab: CGFloat {
-        DetailedMenuStyle.current == .compact ? compactResetRight - 4 : 236
-    }
-
-    private func providerHeader(_ name: String, cost: Double?, toolTip: String? = nil) -> NSMenuItem {
+    /// Texte à gauche, valeur calée au bord droit du menu, quelle que soit l'indentation.
+    private func rightAligned(_ left: NSAttributedString, _ right: NSAttributedString?, indent: CGFloat = 16) -> NSAttributedString {
+        let s = NSMutableAttributedString(attributedString: left)
+        if let right = right { s.append(NSAttributedString(string: "\t")); s.append(right) }
         let para = NSMutableParagraphStyle()
-        para.tabStops = [NSTextTab(textAlignment: .right, location: rightTab)]
-        let s = NSMutableAttributedString(string: name, attributes: [
-            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-            .foregroundColor: NSColor.labelColor, .paragraphStyle: para])
-        if let c = cost {
-            s.append(NSAttributedString(string: "\t" + UI.humanCost(c, decimals: 2), attributes: [
-                .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
-                .paragraphStyle: para]))
-        }
-        return displayItem(s, indent: 16, toolTip: toolTip)
+        para.tabStops = [NSTextTab(textAlignment: .right, location: menuWidth - (indent - menuInset))]
+        para.lineBreakMode = .byTruncatingMiddle
+        s.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: s.length))
+        return s
     }
 
-    /// Infobulle « où part le coût » : ventilation Claude du jour PAR TYPE de token, en
-    /// dollars. Les ratios de prix Anthropic (output 5×, cache-write 1,25×, cache-read
-    /// 0,1× l'input) sont IDENTIQUES pour tous les modèles → on peut répartir le coût
-    /// total connu par type sans coder de prix en dur ni connaître le mix de modèles.
+    /// Barre arrondie (portion pleine = ce qu'il RESTE), avec un repère vertical à la part
+    /// de TEMPS restante. Dessinée à la demande : suit l'apparence claire ou sombre.
+    private func barAttachment(_ w: QuotaWindow, width: CGFloat = 112) -> NSAttributedString {
+        let remaining = w.limit.remaining, marker = w.timeLeft
+        let image = NSImage(size: NSSize(width: width, height: 12), flipped: false) { rect in
+            let x = marker.map { ($0 / 100 * Double(width - 2)).rounded() }
+            NSGraphicsContext.saveGraphicsState()
+            if let x = x {   // jour autour du repère : il se détache du vert comme du gris
+                let clip = NSBezierPath(rect: rect)
+                clip.append(NSBezierPath(rect: NSRect(x: x - 1.5, y: 0, width: 5, height: 12)))
+                clip.windingRule = .evenOdd
+                clip.addClip()
+            }
+            func capsule(_ w: CGFloat) { NSBezierPath(roundedRect: NSRect(x: 0, y: 3, width: w, height: 6), xRadius: 3, yRadius: 3).fill() }
+            NSColor.labelColor.withAlphaComponent(0.16).setFill()
+            capsule(width)
+            if remaining > 0.5 {
+                UI.color(forRemaining: remaining).setFill()
+                capsule(max(6, CGFloat(remaining / 100) * width))
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            if let x = x {
+                NSColor.labelColor.setFill()
+                NSRect(x: x, y: 0, width: 2, height: 12).fill()
+            }
+            return true
+        }
+        image.accessibilityDescription = UI.pct(remaining)
+        let att = NSTextAttachment()
+        att.image = image
+        att.bounds = CGRect(x: 0, y: -2, width: width, height: 12)
+        return NSAttributedString(attachment: att)
+    }
+
+    /// Nom du forfait dans une pastille grise.
+    private func badge(_ text: String) -> NSAttributedString {
+        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.labelColor]
+        let label = NSAttributedString(string: text, attributes: attributes)
+        let size = NSSize(width: ceil(label.size().width) + 12, height: 16)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor.labelColor.withAlphaComponent(0.13).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).fill()
+            label.draw(at: NSPoint(x: 6, y: 1.5))
+            return true
+        }
+        image.accessibilityDescription = text
+        let att = NSTextAttachment()
+        att.image = image
+        att.bounds = CGRect(x: 0, y: -3.5, width: size.width, height: size.height)
+        return NSAttributedString(attachment: att)
+    }
+
+    /// En-tête d'une section : logo, nom, forfait et âge du relevé à gauche ; coût du jour à droite.
+    private func providerHeader(_ name: String, icon: String, plan: String? = nil, note: String? = nil,
+                                value: String?, toolTip: String? = nil) -> NSMenuItem {
+        let space = NSAttributedString(string: "  ", attributes: [.font: NSFont.systemFont(ofSize: 11)])
+        let s = NSMutableAttributedString(attributedString: ProviderIcons.attachment(icon, appearance: NSApp.effectiveAppearance))
+        s.append(space)
+        s.append(NSAttributedString(string: name, attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.labelColor]))
+        if let plan = plan { s.append(space); s.append(badge(plan.prefix(1).uppercased() + plan.dropFirst())) }
+        if let note = note { s.append(space); s.append(small(note)) }
+        return displayItem(rightAligned(s, value.map {
+            NSAttributedString(string: $0, attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor.labelColor])
+        }), indent: menuInset, toolTip: toolTip)
+    }
+
     private typealias Split = Breakdown.Split
 
-    private func claudeBreakdown(_ u: Usage) -> [Split]? { Breakdown.claude(u) }
-    private func codexBreakdown(_ u: Usage) -> [Split]? { Breakdown.codex(u) }
-
-    /// Même ventilation, en texte multi-ligne pour l'infobulle du coût.
+    /// Ventilation du coût par type de token, en infobulle (tous les postes).
     private func costTooltip(_ rows: [Split]?, provider: String, total: Double?) -> String? {
         guard let rows = rows, let total = total else { return nil }
-        let head = I18n.t("\(provider) cost today — \(UI.humanCost(total, decimals: 2)) (est. by token type):",
-                          "Coût \(provider) du jour — \(UI.humanCost(total, decimals: 2)) (est. par type) :")
+        let head = I18n.t("\(provider) cost today: \(UI.humanCost(total, decimals: 2)) (API equivalent, by token type)",
+                          "Coût \(provider) du jour : \(UI.humanCost(total, decimals: 2)) (équivalent API, par type)")
         return rows.reduce(head) { acc, r in
             acc + "\n  \(UI.humanCost(r.dollars, decimals: 2))  \(r.label)  (\(UI.humanTokens(r.tokens)))"
         }
     }
 
-    /// Même ventilation, en lignes de menu (option « toujours afficher ») : libellé +
-    /// nombre de tokens à gauche, dollars alignés à droite, nichée sous l'en-tête coût.
+    /// La même en lignes de menu (option des Réglages), sans les postes sous 1 %.
     private func tokenBreakdownItems(_ rows: [Split]?) -> [NSMenuItem] {
-        guard let rows = rows else { return [] }
-        let para = NSMutableParagraphStyle()
-        // Le détail est indenté de 16 points de plus que l'en-tête.
-        para.tabStops = [NSTextTab(textAlignment: .right, location: rightTab - 16)]
-        return rows.map { r in
-            let s = NSMutableAttributedString(string: r.label, attributes: [
-                .font: NSFont.systemFont(ofSize: 11),
-                .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: para])
-            s.append(NSAttributedString(string: "  (\(UI.humanTokens(r.tokens)))", attributes: [
-                .font: NSFont.systemFont(ofSize: 10),
-                .foregroundColor: NSColor.tertiaryLabelColor, .paragraphStyle: para]))
-            s.append(NSAttributedString(string: "\t" + UI.humanCost(r.dollars, decimals: 2), attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
-                .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: para]))
-            return displayItem(s, indent: 32)
+        guard TokenBreakdownPref.enabled else { return [] }
+        return Breakdown.main(rows).map { r in
+            let s = NSMutableAttributedString(attributedString: small(r.label))
+            s.append(small("  " + UI.humanTokens(r.tokens)))
+            return displayItem(rightAligned(s, small(UI.humanCost(r.dollars, decimals: 2)), indent: 36), indent: 36)
         }
     }
 
-    /// Une fenêtre de quota : ligne compacte (icône + libellé · barre fine · « X% »),
-    /// puis, en dessous, l'heure de reset (jour + heure + temps relatif). Colonnes
-    /// alignées par tabulations.
-    private func compactQuota(symbol: String, label: String, limit: Limit?, toolTip: String? = nil) -> [NSMenuItem] {
-        let compact = DetailedMenuStyle.current == .compact
+    /// Une fenêtre de quota : libellé, barre, % restant et temps avant le reset. Dessous,
+    /// l'heure où le quota sera vide si le rythme continue, et en mode normal l'heure de reset.
+    private func quotaItems(_ w: QuotaWindow, toolTip: String? = nil) -> [NSMenuItem] {
         let para = NSMutableParagraphStyle()
-        para.tabStops = [NSTextTab(textAlignment: .left, location: compact ? 62 : 60),
-                         NSTextTab(textAlignment: .right, location: compact ? 162 : 216)]
-        if compact { para.tabStops.append(NSTextTab(textAlignment: .right, location: compactResetRight)) }   // colonne « ↻ » alignée à droite
-        let s = NSMutableAttributedString(attributedString: rowIcon(symbol))
-        s.append(NSAttributedString(string: " " + label, attributes: [
-            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
-        if let l = limit {
-            let color = UI.color(forRemaining: l.remaining)
-            s.append(NSAttributedString(string: "\t"))
-            s.append(barAttachment(remaining: l.remaining, color: color, width: compact ? 64 : 150))
-            s.append(NSAttributedString(string: "\t" + String(format: "%.0f%%", l.remaining), attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium), .foregroundColor: color]))
-        } else {
-            s.append(NSAttributedString(string: "\t" + I18n.t("unlimited", "non plafonné"), attributes: [
-                .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
-        }
-        if compact, let reset = limit?.resetsAt {
-            let short = UI.resetText(reset).components(separatedBy: " · ").last ?? ""
-            s.append(NSAttributedString(string: "\t↻ " + short, attributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.secondaryLabelColor]))
-        }
+        para.tabStops = [NSTextTab(textAlignment: .left, location: 50),
+                         NSTextTab(textAlignment: .right, location: 212),
+                         NSTextTab(textAlignment: .right, location: menuWidth)]
+        let s = NSMutableAttributedString(string: w.label + "\t", attributes: [
+            .font: NSFont.systemFont(ofSize: 12), .foregroundColor: UI.secondary])
+        s.append(barAttachment(w))
+        s.append(NSAttributedString(string: "\t" + UI.pct(w.limit.remaining), attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: UI.textColor(forRemaining: w.limit.remaining)]))
+        if let left = w.limit.resetsAt?.timeIntervalSinceNow, left > 0 { s.append(small("\t" + UI.elapsed(left))) }
         s.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: s.length))
-
-        var out = [displayItem(s, indent: 16,
-                               toolTip: toolTip ?? limit?.resetsAt.map { UI.resetText($0) })]
-        if !compact, let l = limit, l.resetsAt != nil {
-            out.append(displayItem(NSAttributedString(string: UI.resetText(l.resetsAt), attributes: [
-                .font: NSFont.systemFont(ofSize: 11),
-                .foregroundColor: NSColor.tertiaryLabelColor]), indent: 40))
+        var tip = [toolTip, w.limit.resetsAt.map { UI.resetText($0) }].compactMap { $0 }
+        if w.timeLeft != nil {
+            tip.append(I18n.t("The mark shows the time left: a bar shorter than the mark means you are using it too fast.",
+                              "Le repère marque le temps restant : une barre plus courte que lui, c'est une consommation trop rapide."))
+        }
+        var out = [displayItem(s, indent: menuInset, toolTip: tip.isEmpty ? nil : tip.joined(separator: "\n"))]
+        if let empty = w.emptyAt {
+            out.append(displayItem(small(UI.paceText(empty), color: UI.warning, weight: .medium), indent: menuInset + 50))
+        }
+        if DetailedMenuStyle.current != .compact, let reset = w.limit.resetsAt {
+            out.append(displayItem(small(UI.resetText(reset)), indent: menuInset + 50))
         }
         return out
     }
@@ -3273,7 +3394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let text = I18n.t("Balance: ", "Solde : ") + UI.humanCost(balance, decimals: 2) + " / " + UI.humanCost(total, decimals: 2)
             + " · " + I18n.t("spent ", "dépensé ") + UI.humanCost(total - balance, decimals: 2)
         return displayItem(NSAttributedString(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]), indent: 16,
+            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: UI.secondary]), indent: 16,
             toolTip: I18n.t("Whole account; today's spend is in the header", "Compte entier ; la dépense du jour est dans l'en-tête"))
     }
 
@@ -3282,22 +3403,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let quotas = r.freeQuotas ?? []
         func note(_ s: String, indent: CGFloat = 16, toolTip: String? = nil) -> NSMenuItem {
             displayItem(NSAttributedString(string: s, attributes: [
-                .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]), indent: indent, toolTip: toolTip)
+                .font: NSFont.systemFont(ofSize: 11), .foregroundColor: UI.secondary]), indent: indent, toolTip: toolTip)
         }
         func used(_ q: FreeQuota) -> String {
             "\(q.model) · \(UI.humanTokens(q.total - q.remaining)) / \(UI.humanTokens(q.total)) " + I18n.t("used", "consommés")
         }
         var items: [NSMenuItem] = []
         for w in r.plan ?? [] {
-            items += compactQuota(symbol: "calendar", label: w.label, limit: Limit(utilization: w.used, resetsAt: w.resetsAt),
-                                  toolTip: I18n.t("Token Plan: ", "Token Plan : ") + String(format: "%.2f", w.used) + "% " + I18n.t("used", "consommés"))
+            items += quotaItems(QuotaWindow(label: w.label, limit: Limit(utilization: w.used, resetsAt: w.resetsAt)),
+                                toolTip: I18n.t("Token Plan: ", "Token Plan : ") + String(format: "%.2f", w.used) + "% " + I18n.t("used", "consommés"))
         }
         if let q = quotas.first {
             let tip = quotas.map { used($0) + ($0.expires.map { I18n.t(" · expires ", " · expire le ") + $0 } ?? "") }
-            items += compactQuota(symbol: "gift", label: I18n.t("free", "gratuit"),
-                                  limit: Limit(utilization: 100 - q.remaining / q.total * 100, resetsAt: nil),
-                                  toolTip: tip.joined(separator: "\n"))
-            items.append(note(used(q), indent: 40))
+            items += quotaItems(QuotaWindow(label: I18n.t("free", "gratuit"),
+                                            limit: Limit(utilization: 100 - q.remaining / q.total * 100, resetsAt: nil)),
+                                toolTip: tip.joined(separator: "\n"))
+            items.append(note(used(q), indent: menuInset + 50))
         } else {
             items.append(note(r.remaining == nil ? I18n.t("No active free quota (pay-as-you-go)", "Aucun quota gratuit actif (paiement à l'usage)")
                                                  : I18n.t("Free quota untouched", "Quota gratuit intact")))
@@ -3314,50 +3435,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return items
     }
 
-    private func headerItem() -> NSMenuItem {
-        let builtIn = [("claude", "Claude"), ("codex", "Codex"), ("ollama", "Ollama")]
-        var providers = builtIn.filter { ContentPref.visible($0.0) }
-        providers += AddedProviders.configs.filter { ContentPref.visible($0.id) }.map { ($0.openRouter ? "openrouter" : $0.id, $0.name) }
-        if ContentPref.visible("local") { providers.append(("local", I18n.t("Local models", "Modèles locaux"))) }
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .bold),
-            .foregroundColor: NSColor.secondaryLabelColor,
-        ]
-        let attr = NSMutableAttributedString(string: providers.isEmpty ? "Usage" : "Usage — ", attributes: attributes)
-        for (index, provider) in providers.enumerated() {
-            if index > 0 { attr.append(NSAttributedString(string: "  ", attributes: attributes)) }
-            attr.append(ProviderIcons.attachment(provider.0, appearance: NSApp.effectiveAppearance))
+    /// En tête du menu : dépense du jour (Claude + Codex) et projection à minuit.
+    private func totalItem(_ total: Double?) -> NSMenuItem {
+        guard let total = total else {
+            return displayItem(NSAttributedString(string: "Agent Usage", attributes: [
+                .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.labelColor]), indent: menuInset)
         }
-        return displayItem(attr, indent: 14, toolTip: providers.map { $0.1 }.joined(separator: " · "), wrapWidth: 236)
+        func grey(_ s: String) -> NSAttributedString {
+            NSAttributedString(string: s, attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular), .foregroundColor: UI.secondary])
+        }
+        let s = NSMutableAttributedString(string: UI.humanCost(total), attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 22, weight: .semibold), .foregroundColor: NSColor.labelColor])
+        s.append(grey(I18n.t("  today", "  aujourd’hui")))
+        let projected = UI.projectedCost(spentSoFar: total).map { UI.humanCost($0) }
+        return displayItem(rightAligned(s, projected.map { grey(I18n.t("≈ \($0) by midnight", "≈ \($0) à minuit")) }), indent: menuInset,
+                           toolTip: I18n.t("Claude + Codex, at API prices. Projection at today's pace.",
+                                           "Claude + Codex, au tarif de l'API. Projection au rythme du jour."))
     }
 
     private func footerItems() -> [NSMenuItem] {
-        var items: [NSMenuItem] = []
-        if let d = lastUpdate {
-            items.append(displayItem(NSAttributedString(
-                string: I18n.t("Updated", "Mis à jour") + " " + UI.agoText(d),
-                attributes: [.font: NSFont.systemFont(ofSize: 11),
-                             .foregroundColor: NSColor.tertiaryLabelColor]), indent: 14))
+        func action(_ title: String, _ selector: Selector, _ key: String, note: String? = nil) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: selector, keyEquivalent: key)
+            item.target = self
+            if let note = note {
+                let s = NSMutableAttributedString(string: title, attributes: [.font: NSFont.menuFont(ofSize: 0)])
+                s.append(small("   " + note))
+                item.attributedTitle = s
+            }
+            return item
         }
+        var note = lastUpdate.map { UI.agoText($0) }
         if let next = nextAllowedFetch, next > Date() {
             let mins = max(1, Int(next.timeIntervalSinceNow / 60))
-            items.append(displayItem(NSAttributedString(
-                string: I18n.t("Auto-retry in ~\(mins) min", "Réessai auto dans ~\(mins) min"),
-                attributes: [.font: NSFont.systemFont(ofSize: 10),
-                             .foregroundColor: NSColor.tertiaryLabelColor]), indent: 14))
+            note = [note, I18n.t("retry in \(mins) min", "réessai dans \(mins) min")].compactMap { $0 }.joined(separator: " · ")
         }
-        if !items.isEmpty { items.append(.separator()) }   // sinon double séparateur
-        let preferences = NSMenuItem(title: I18n.t("Settings…", "Réglages…"), action: #selector(openPreferences), keyEquivalent: ",")
-        preferences.target = self
-        items.append(preferences)
-
-        let refreshItem = NSMenuItem(title: I18n.t("Refresh", "Rafraîchir"), action: #selector(forceRefresh), keyEquivalent: "r")
-        refreshItem.target = self
-        items.append(refreshItem)
-        let quitItem = NSMenuItem(title: I18n.t("Quit", "Quitter"), action: #selector(quit), keyEquivalent: "q")
-        quitItem.target = self
-        items.append(quitItem)
-        return items
+        return [action(I18n.t("Refresh", "Rafraîchir"), #selector(forceRefresh), "r", note: note),
+                action(I18n.t("Settings…", "Réglages…"), #selector(openPreferences), ","),
+                action(I18n.t("Quit", "Quitter"), #selector(quit), "q")]
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -3493,7 +3608,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return s
         }
         // Groupe façon Réglages Système : titre au-dessus, lignes séparées par un filet, note en dessous.
-        func group(_ title: String?, footer: String? = nil, _ rows: [NSView], below: NSView? = nil) -> NSView {
+        func group(_ title: String?, footer: String? = nil, _ rows: [NSView]) -> NSView {
             var lines: [NSView] = []
             for (i, r) in rows.enumerated() {
                 if i > 0 { let sep = NSBox(); sep.boxType = .separator; lines.append(pad(sep, h: 10, v: 0)) }
@@ -3509,32 +3624,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 stack.leadingAnchor.constraint(equalTo: box.leadingAnchor), stack.trailingAnchor.constraint(equalTo: box.trailingAnchor)])
             var parts: [NSView] = (title.map { [pad(text($0, weight: .bold), h: 2, v: 0)] } ?? []) + [box]
             if let footer = footer { parts.append(pad(text(footer, size: 11, color: .secondaryLabelColor), h: 2, v: 0)) }
-            if let below = below { parts.append(below) }
             return vstack(parts, spacing: 6)
         }
-        func providerLabel(_ title: String, id: String) -> NSTextField {
-            let label = text(title)
-            let value = NSMutableAttributedString(attributedString: ProviderIcons.attachment(id, size: 16, appearance: window.effectiveAppearance))
-            value.append(NSAttributedString(string: "  " + title, attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor]))
-            label.attributedStringValue = value
-            return label
+        /// Logo, nom, et une ligne d'état en dessous.
+        func providerLabel(_ title: String, id: String, status: (text: String, alert: Bool)) -> NSView {
+            let icon = NSImageView(image: ProviderIcons.image(id, size: 20, appearance: window.effectiveAppearance) ?? NSImage())
+            icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+            let detail = text(status.text, size: 11, color: status.alert ? UI.warning : .secondaryLabelColor)
+            detail.toolTip = status.text
+            let labels = NSStackView(views: [text(title, weight: .medium), detail])
+            labels.orientation = .vertical; labels.alignment = .leading; labels.spacing = 1
+            let s = NSStackView(views: [icon, labels])
+            s.orientation = .horizontal; s.alignment = .centerY; s.spacing = 10
+            s.setHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)   // c'est elle qui s'étire, pas l'interrupteur
+            return s
         }
-        func row(_ title: String, _ control: NSView, width: CGFloat? = nil, iconID: String? = nil) -> NSView {
-            let label = iconID.map { providerLabel(title, id: $0) } ?? text(title)
+        func row(_ label: NSView, _ control: NSView, width: CGFloat? = nil) -> NSView {
             label.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
             control.setContentHuggingPriority(.required, for: .horizontal)
             if let width = width { control.widthAnchor.constraint(equalToConstant: width).isActive = true }
             let s = NSStackView(views: [label, control])
-            s.orientation = .horizontal; s.alignment = .centerY; s.spacing = 12
+            s.orientation = .horizontal; s.alignment = .centerY; s.spacing = 12; s.distribution = .fill
             return s
         }
-        func toggle(_ title: String, id: String, on: Bool, action: Selector) -> NSView {
+        func toggle(_ title: String, id: String, on: Bool, action: Selector) -> PrefSwitch {
             let sw = PrefSwitch()
             sw.setAccessibilityLabel(title)
             sw.state = on ? .on : .off
             sw.identifier = NSUserInterfaceItemIdentifier(id)
             sw.target = self; sw.action = action
-            return row(title, sw, iconID: id == "tokens" ? nil : id)
+            return sw
+        }
+        func section(_ title: String, id: String) -> NSView {
+            row(providerLabel(title, id: id, status: sectionStatus(id)),
+                toggle(title, id: id, on: ContentPref.visible(id), action: #selector(preferenceVisibilityChanged(_:))))
         }
 
         func glass(_ material: NSVisualEffectView.Material, radius: CGFloat = 0) -> NSVisualEffectView {
@@ -3611,7 +3734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !configs.isEmpty { header(I18n.t("Custom", "Personnalisés")) }
         for p in configs {
             popup.addItem(withTitle: p.name); popup.lastItem?.representedObject = "custom:" + p.id
-            popup.lastItem?.image = ProviderIcons.image(p.openRouter ? "openrouter" : p.id, appearance: window.effectiveAppearance)
+            popup.lastItem?.image = ProviderIcons.image(p.iconID, appearance: window.effectiveAppearance)
         }
         header(I18n.t("All providers", "Tous fournisseurs"))
         popup.addItem(withTitle: BarProvider.total.menuTitle); popup.lastItem?.representedObject = BarProvider.total.rawValue
@@ -3632,19 +3755,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         langPopup.selectItem(withTitle: I18n.current.menuTitle)
         langPopup.target = self; langPopup.action = #selector(preferenceLanguageChanged(_:))
         let barGroup = group(I18n.t("Menu bar", "Barre de menus"), [
-            row(I18n.t("Indicator", "Indicateur"), popup, width: 200)])
+            row(text(I18n.t("Indicator", "Indicateur")), popup, width: 200)])
         let menuGroup = group(I18n.t("Menu", "Menu"), [
-            row(I18n.t("Layout", "Présentation"), style, width: 200),
-            row(I18n.t("Language", "Langue"), langPopup, width: 200),
-            toggle(I18n.t("Cost by token type", "Coût par type de token"), id: "tokens",
-                   on: TokenBreakdownPref.enabled, action: #selector(preferenceTokensChanged(_:)))])
+            row(text(I18n.t("Layout", "Présentation")), style, width: 200),
+            row(text(I18n.t("Language", "Langue")), langPopup, width: 200),
+            row(text(I18n.t("Cost by token type", "Coût par type de token")),
+                toggle(I18n.t("Cost by token type", "Coût par type de token"), id: "tokens",
+                       on: TokenBreakdownPref.enabled, action: #selector(preferenceTokensChanged(_:))))])
 
-        // Fournisseurs : intégrés et ajoutés dans une seule liste.
-        let builtIn = [("claude", "Claude"), ("codex", "Codex"), ("ollama", "Ollama"), ("local", I18n.t("Local models", "Modèles locaux")),
-                       ("switches", I18n.t("Model switches", "Bascules de modèles"))]
-        var providerRows: [NSView] = builtIn.map { toggle($0.1, id: $0.0, on: ContentPref.visible($0.0), action: #selector(preferenceVisibilityChanged(_:))) }
+        // Fournisseurs (intégrés puis ajoutés) ; les autres sections du menu à part.
+        var providerRows = [section("Claude", id: "claude"), section("Codex", id: "codex"), section("Ollama Cloud", id: "ollama")]
         providerRows += configs.map { p in
-            let name = providerLabel(p.name, id: p.openRouter ? "openrouter" : p.id)
+            let name = providerLabel(p.name, id: p.iconID, status: addedStatus(p))
             name.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
             let more = NSPopUpButton(frame: .zero, pullsDown: true)
             more.isBordered = false
@@ -3657,32 +3779,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 more.addItem(withTitle: title)
                 more.lastItem?.target = self; more.lastItem?.action = action; more.lastItem?.representedObject = p.id
             }
-            let sw = PrefSwitch()
-            sw.setAccessibilityLabel(I18n.t("Show \(p.name)", "Afficher \(p.name)"))
-            sw.state = ContentPref.visible(p.id) ? .on : .off
-            sw.identifier = NSUserInterfaceItemIdentifier(p.id)
-            sw.target = self; sw.action = #selector(preferenceVisibilityChanged(_:))
             var views: [NSView] = [name]
             if p.isAlibaba {
                 let connect = NSButton(title: alibabaLoginTitle, target: self, action: #selector(connectAlibaba))
                 connect.isEnabled = alibabaLogin == nil && Alibaba.binary() != nil
                 views.append(connect)
             }
-            views += [more, sw]
+            views += [more, toggle(I18n.t("Show \(p.name)", "Afficher \(p.name)"), id: p.id, on: ContentPref.visible(p.id),
+                                   action: #selector(preferenceVisibilityChanged(_:)))]
             let s = NSStackView(views: views)
             s.orientation = .horizontal; s.alignment = .centerY; s.spacing = 8
             return s
         }
-        let add = NSButton(title: I18n.t("Add Provider…", "Ajouter un fournisseur…"), target: self, action: #selector(addProvider))
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
-        let actions = NSStackView(views: [spacer, add])
-        actions.orientation = .horizontal; actions.spacing = 8
         let providersGroup = group(nil,
-                                   footer: I18n.t("Turned-off providers are hidden from the menu.", "Les fournisseurs désactivés sont masqués du menu."),
-                                   providerRows, below: actions)
+                                   footer: I18n.t("Turned-off providers are neither shown nor queried.", "Un fournisseur désactivé n'est ni affiché ni interrogé."),
+                                   providerRows)
+        let otherGroup = group(I18n.t("Other menu sections", "Autres sections du menu"), [
+            section(I18n.t("Local models", "Modèles locaux"), id: "local"),
+            section(I18n.t("Model switches", "Bascules de modèles"), id: "switches")])
+        window.toolbar?.items.first { $0.itemIdentifier == PrefTab.add }?.title = I18n.t("Add a provider…", "Ajouter un fournisseur…")
 
-        let cards = vstack(preferencesTab == PrefTab.providers ? [providersGroup] : [barGroup, menuGroup], spacing: 22)
+        let cards = vstack(preferencesTab == PrefTab.providers ? [providersGroup, otherGroup] : [barGroup, menuGroup], spacing: 22)
         let document = FlippedView()
         cards.translatesAutoresizingMaskIntoConstraints = false
         document.addSubview(cards)
@@ -3779,6 +3896,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    /// La ligne d'état d'une section, dans les Réglages : (texte, alerte ?).
+    private func sectionStatus(_ id: String) -> (text: String, alert: Bool) {
+        let u = lastUsage ?? Usage()
+        func left(_ plan: String?, _ windows: [QuotaWindow], none: String) -> (String, Bool) {
+            // La fenêtre la plus longue : c'est elle qui décide si la semaine tient.
+            let quota = windows.first { $0.length == QuotaWindow.week } ?? windows.last
+            let parts = [plan?.capitalized, quota.map {
+                let left = UI.pct($0.limit.remaining)
+                return $0.length == QuotaWindow.week ? I18n.t("\(left) left this week", "reste \(left) cette semaine")
+                    : I18n.t("\(left) left (\($0.label))", "reste \(left) (\($0.label))")
+            }].compactMap { $0 }
+            return (parts.isEmpty ? none : parts.joined(separator: ", "), false)
+        }
+        switch id {
+        case "claude":
+            if let notice = claudeNotice { return (notice, true) }
+            return left(u.claudePlan, u.claudeWindows, none: I18n.t("No data yet", "Pas encore de données"))
+        case "codex":
+            return left(u.codexPlan, u.codexWindows, none: I18n.t("No session on this Mac", "Aucune session sur ce Mac"))
+        case "ollama":
+            if let problem = u.ollamaAlert ?? u.ollamaError { return (problem, true) }
+            return left(u.ollamaPlan, u.ollamaWindows,
+                        none: I18n.t("Quotas not published; shown when a limit is hit", "Quotas non publiés ; affiché si une limite est atteinte"))
+        case "local": return (I18n.t("Ollama and LM Studio on this Mac", "Ollama et LM Studio sur ce Mac"), false)
+        default: return (I18n.t("Automatic moves from one model to another", "Passages automatiques d'un modèle à un autre"), false)
+        }
+    }
+
+    private func addedStatus(_ p: AddedProvider) -> (text: String, alert: Bool) {
+        guard ContentPref.visible(p.id), let r = AddedProviders.readings.first(where: { $0.id == p.id }) else {
+            return (p.openRouter ? I18n.t("Balance and today's spend", "Solde et dépense du jour")
+                    : p.isAlibaba ? I18n.t("Plan and free quota", "Forfait et quota gratuit")
+                    : p.url, false)
+        }
+        if let problem = providerStatus(r) { return (problem, true) }
+        let parts = r.windows.prefix(1).map { I18n.t("\(UI.pct($0.limit.remaining)) left", "reste \(UI.pct($0.limit.remaining))") }
+            + [r.balance.map { I18n.t("balance ", "solde ") + UI.humanCost($0, decimals: 2) },
+               r.dailyCost.map { UI.humanCost($0, decimals: 2) + I18n.t(" today", " aujourd’hui") }].compactMap { $0 }
+        let line = parts.joined(separator: ", ")
+        return (line.isEmpty ? I18n.t("Connected", "Connecté") : line.prefix(1).uppercased() + line.dropFirst(), false)
+    }
+
     @objc private func preferenceMenuStyleChanged(_ sender: NSPopUpButton) {
         guard let raw = sender.selectedItem?.representedObject as? String else { return }
         UserDefaults.standard.set(raw, forKey: "detailedMenuStyle")
@@ -3800,6 +3959,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func preferenceVisibilityChanged(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
         ContentPref.setVisible(id, sender.state == .on)
+        if sender.state == .on { refreshAddedProviders(force: true); refreshLocal() }   // rien n'était relevé, masqué
         publishPreferences()
     }
     @objc private func preferenceTokensChanged(_ sender: NSButton) {
@@ -3809,6 +3969,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let raw = sender.selectedItem?.representedObject as? String else { return }
         if raw.hasPrefix("custom:") {
             UserDefaults.standard.set(String(raw.dropFirst(7)), forKey: "customBarProvider")
+            refreshAddedProviders(force: true)
         } else if let p = BarProvider(rawValue: raw) {
             UserDefaults.standard.removeObject(forKey: "customBarProvider")
             BarPref.set(p)
@@ -3840,8 +4001,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func providerErrorItems(_ r: ProviderReading) -> [NSMenuItem] {
         guard let status = providerStatus(r) else { return [] }
         var items = [displayItem(NSAttributedString(string: status, attributes: [
-            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.systemOrange]),
-            indent: 16, toolTip: r.error, wrapWidth: rightTab)]
+            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: UI.warning]),
+            indent: menuInset, toolTip: r.error, wrapWidth: menuWidth)]
         if AddedProviders.configs.contains(where: { $0.id == r.id && $0.isAlibaba }) {
             items.append(alibabaLoginItem())
         }
@@ -3886,8 +4047,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addedRefreshAt = Date()
         addedGeneration += 1
         let generation = addedGeneration
-        let configs = AddedProviders.configs
-        let ids = Set(configs.map { $0.id })
+        let inBar = UserDefaults.standard.string(forKey: "customBarProvider")
+        let configs = AddedProviders.configs.filter { ContentPref.visible($0.id) || $0.id == inBar }
+        let ids = Set(AddedProviders.configs.map { $0.id })
         AddedProviders.readings.removeAll { !ids.contains($0.id) }
         for p in configs {
             DispatchQueue.global(qos: .utility).async {
@@ -3900,6 +4062,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         (configs.firstIndex { $0.id == a.id } ?? 0) < (configs.firstIndex { $0.id == b.id } ?? 0)
                     }
                     let usage = self.lastUsage ?? Usage()
+                    if self.preferencesWindow?.isVisible == true { self.buildPreferences() }
                     self.updateTitle(usage)
                     WidgetFeed.publish(usage, updated: self.lastUpdate ?? Date())
                     if self.menuOpen { self.pendingLocalRebuild = true }
@@ -3933,7 +4096,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch d.kind {
             case .builtIn(let section): icon.image = ProviderIcons.image(section.lowercased(), appearance: alert.window.effectiveAppearance)
             case .openRouter: icon.image = ProviderIcons.image("openrouter", appearance: alert.window.effectiveAppearance)
-            case .alibaba: break
+            case .alibaba: icon.image = ProviderIcons.image("alibaba", appearance: alert.window.effectiveAppearance)
             case .added: icon.image = ProviderIcons.image(d.name.lowercased(), appearance: alert.window.effectiveAppearance)
             case .custom: break
             }
@@ -4117,105 +4280,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Change le fournisseur affiché dans la barre de menus (effet immédiat).
-    @objc func changeBarProvider(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let p = BarProvider(rawValue: raw),
-              p != BarPref.current else { return }
-        UserDefaults.standard.removeObject(forKey: "customBarProvider")
-        BarPref.set(p)
-        if preferencesWindow?.isVisible == true { buildPreferences() }
-        if let u = lastUsage { updateTitle(u); rebuildMenu(usage: u) }
-    }
-
-    /// Active/désactive l'affichage permanent de la ventilation du coût par type de token.
-    @objc func toggleTokenBreakdown() {
-        TokenBreakdownPref.toggle()
-        if let u = lastUsage { rebuildMenu(usage: u) }
-    }
-
-
-    /// Change la langue de l'interface et reconstruit l'affichage immédiatement.
-    @objc func changeLanguage(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let l = Lang(rawValue: raw),
-              l != I18n.current else { return }
-        I18n.set(l)
-        if let u = lastUsage { updateTitle(u); rebuildMenu(usage: u) }
-        else { rebuildMenu(loadingMessage: I18n.t("Loading…", "Chargement…")) }
-    }
-
-    /// Pied de menu : coût total du jour (Claude + Codex) + projection, sur une ligne.
-    private func costItems(total: Double) -> [NSMenuItem] {
-        let proj = UI.projectedCost(spentSoFar: total)
-        let txt = I18n.t("Today \(UI.humanCost(total)) · ~\(UI.humanCost(proj)) projected",
-                         "Aujourd’hui \(UI.humanCost(total)) · ~\(UI.humanCost(proj)) projeté")
-        return [displayItem(NSAttributedString(string: txt, attributes: [
-            .font: NSFont.systemFont(ofSize: 11),
-            .foregroundColor: NSColor.secondaryLabelColor]), indent: 16)]
-    }
-
-    /// Section Claude : en-tête (plan + coût du jour), puis fenêtres 5 h et hebdo.
+    /// Section Claude : forfait et coût du jour, puis les fenêtres que le compte possède
+    /// (Ultra n'a pas de limite 5 h).
     private func claudeItems(_ u: Usage) -> [NSMenuItem] {
-        let name = u.claudePlan.map { "Claude · \($0)" } ?? "Claude"
-        let rows = claudeBreakdown(u)
-        var items = [providerHeader(name, cost: u.todayCost,
+        let rows = Breakdown.claude(u)
+        var items = [providerHeader("Claude", icon: "claude", plan: u.claudePlan,
+                                    value: u.todayCost.map { UI.humanCost($0, decimals: 2) },
                                     toolTip: costTooltip(rows, provider: "Claude", total: u.todayCost))]
-        if TokenBreakdownPref.enabled { items += tokenBreakdownItems(rows) }
-        items += compactQuota(symbol: "hourglass", label: I18n.t("5h", "5h"), limit: u.fiveHour)
-        items += compactQuota(symbol: "calendar", label: I18n.t("week", "hebdo"), limit: u.sevenDay)
-        return items
+        for w in u.claudeWindows { items += quotaItems(w) }
+        if let notice = claudeNotice {
+            items.append(displayItem(small(notice, color: UI.warning), indent: menuInset, wrapWidth: menuWidth))
+        }
+        return items + tokenBreakdownItems(rows)
     }
 
-    /// Section Codex : plan, coût, fenêtres disponibles et âge du relevé local.
+    /// Section Codex : forfait, coût, fenêtres disponibles et âge du relevé local.
     private func codexItems(_ u: Usage) -> [NSMenuItem] {
-        let name = u.codexPlan.map { "Codex · \($0)" } ?? "Codex"
-        let rows = codexBreakdown(u)
-        var items: [NSMenuItem] = [providerHeader(name, cost: u.codexTodayCost,
-                                                  toolTip: costTooltip(rows, provider: "Codex", total: u.codexTodayCost))]
-        if TokenBreakdownPref.enabled { items += tokenBreakdownItems(rows) }
-        let hasQuota = (u.codexFiveHour != nil || u.codexSevenDay != nil)
-        if let f = u.codexFiveHour {
-            items += compactQuota(symbol: "hourglass", label: I18n.t("5h", "5h"), limit: f)
-        }
-        if let w = u.codexSevenDay {
-            items += compactQuota(symbol: "calendar", label: I18n.t("week", "hebdo"), limit: w)
-        }
+        let rows = Breakdown.codex(u), windows = u.codexWindows
         // Compact : l'âge du relevé n'apparaît que s'il commence à dater.
-        if hasQuota, let asOf = u.codexAsOf,
-           DetailedMenuStyle.current != .compact || Date().timeIntervalSince(asOf) > 900 {
-            items.append(displayItem(NSAttributedString(
-                string: I18n.t("last reading \(UI.agoText(asOf))", "dernier relevé \(UI.agoText(asOf))"),
-                attributes: [.font: NSFont.systemFont(ofSize: 10),
-                             .foregroundColor: NSColor.tertiaryLabelColor]), indent: 16))
+        let age = u.codexAsOf.flatMap { asOf -> String? in
+            guard !windows.isEmpty, DetailedMenuStyle.current != .compact || Date().timeIntervalSince(asOf) > 900 else { return nil }
+            return UI.agoText(asOf)
         }
-        if !hasQuota && u.codexTodayCost == nil {
-            items.append(displayItem(NSAttributedString(
-                string: I18n.t("Codex data unavailable", "données Codex indisponibles"),
-                attributes: [.font: NSFont.systemFont(ofSize: 11),
-                             .foregroundColor: NSColor.tertiaryLabelColor]), indent: 16))
+        var items = [providerHeader("Codex", icon: "codex", plan: u.codexPlan, note: age,
+                                    value: u.codexTodayCost.map { UI.humanCost($0, decimals: 2) },
+                                    toolTip: costTooltip(rows, provider: "Codex", total: u.codexTodayCost))]
+        for w in windows { items += quotaItems(w) }
+        if windows.isEmpty && u.codexTodayCost == nil {
+            items.append(displayItem(small(I18n.t("Codex data unavailable", "Données Codex indisponibles")), indent: menuInset))
         }
-        return items
+        return items + tokenBreakdownItems(rows)
     }
 
     /// Section Ollama Cloud : affichée UNIQUEMENT si une clé API est configurée
     /// (sinon on n'a rien à montrer). Pas de ligne de reset : l'API n'en publie pas.
     private func ollamaItems(_ u: Usage) -> [NSMenuItem] {
         guard u.ollamaSession != nil || u.ollamaWeekly != nil || u.ollamaError != nil || u.ollamaAlert != nil || u.ollamaSessionInactive == true else { return [] }
-        let name = u.ollamaPlan.map { "Ollama · \($0)" } ?? "Ollama · cloud"
-        var items: [NSMenuItem] = [providerHeader(name, cost: nil,
+        var items: [NSMenuItem] = [providerHeader("Ollama", icon: "ollama", plan: u.ollamaPlan ?? "cloud", value: nil,
             toolTip: I18n.t("Cloud quotas remaining, not local model usage", "Quotas cloud restants, pas la consommation des modèles locaux"))]
         func note(_ text: String) -> NSMenuItem {
-            displayItem(NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.secondaryLabelColor]), indent: 16)
+            displayItem(NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: UI.secondary]), indent: 16)
         }
         if let error = u.ollamaAlert ?? u.ollamaError { items.append(note(error)); return items }
         if u.ollamaSessionInactive == true { items.append(note(I18n.t("Session inactive — no requests in this window", "Session inactive — aucune requête dans cette fenêtre"))) }
-        if u.ollamaSession != nil {
-            items += compactQuota(symbol: "bolt", label: I18n.t("session", "session"),
-                                  limit: u.ollamaSession)
-        }
-        if u.ollamaWeekly != nil {
-            items += compactQuota(symbol: "calendar", label: I18n.t("week", "hebdo"),
-                                  limit: u.ollamaWeekly)
-        }
+        for w in u.ollamaWindows { items += quotaItems(w) }
         if let date = u.ollamaAsOf {
             items.append(note(I18n.t("Remaining quotas · reading ", "Quotas restants · relevé ") + UI.agoText(date)))
         }
@@ -4230,7 +4338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 string: I18n.t("\(UI.humanCost(c, decimals: 2)) over 4 weeks",
                                "\(UI.humanCost(c, decimals: 2)) sur 4 semaines"),
                 attributes: [.font: NSFont.systemFont(ofSize: 10),
-                             .foregroundColor: NSColor.tertiaryLabelColor]), indent: 16))
+                             .foregroundColor: UI.secondary]), indent: 16))
         }
         return items
     }
@@ -4239,31 +4347,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// dernière) avec la raison de la dernière en sous-titre. Vide si aucune bascule du jour.
     private func switchItems(_ u: Usage) -> [NSMenuItem] {
         guard let list = u.llmSwitches, !list.isEmpty else { return [] }
-        func line(_ label: String, _ value: String, indent: CGFloat, size: CGFloat, color: NSColor) -> NSMenuItem {
-            let para = NSMutableParagraphStyle()
-            para.tabStops = [NSTextTab(textAlignment: .right, location: rightTab - (indent - 16))]
-            para.lineBreakMode = .byTruncatingMiddle
-            let s = NSMutableAttributedString(string: label, attributes: [
-                .font: NSFont.systemFont(ofSize: size), .foregroundColor: color, .paragraphStyle: para])
-            if !value.isEmpty {
-                s.append(NSAttributedString(string: "\t" + value, attributes: [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .regular),
-                    .foregroundColor: color, .paragraphStyle: para]))
-            }
-            return self.displayItem(s, indent: indent)
-        }
         let hm = DateFormatter()
         hm.locale = I18n.locale
         hm.dateFormat = "HH:mm"
-        var items = [line(I18n.t("Model switches today: \(list.count)", "Bascules aujourd'hui : \(list.count)"), "",
-                          indent: 16, size: 12, color: .labelColor)]
+        var items = [providerHeader(I18n.t("Model switches", "Bascules de modèles"), icon: "switches", value: "\(list.count)")]
         for g in LlmSwitches.grouped(list).prefix(6) {
-            items.append(line(g.route, "×\(g.count)  ·  \(hm.string(from: g.last.ts))",
-                              indent: 28, size: 11, color: .secondaryLabelColor))
+            items.append(displayItem(rightAligned(small(g.route), small("×\(g.count) · \(hm.string(from: g.last.ts))"), indent: 36), indent: 36))
             if !g.last.reason.isEmpty {
                 items.append(self.displayItem(NSAttributedString(string: g.last.reason, attributes: [
                     .font: NSFont.systemFont(ofSize: 10),
-                    .foregroundColor: NSColor.tertiaryLabelColor]), indent: 44))
+                    .foregroundColor: UI.secondary]), indent: 52))
             }
         }
         return items
@@ -4281,17 +4374,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let compact = DetailedMenuStyle.current == .compact
         func attr(_ label: String, _ value: String, size: CGFloat, color: NSColor, indent: CGFloat) -> NSAttributedString {
-            // La tabulation est relative à l'origine du champ : on retire l'indentation
-            // en trop pour que tous les montants finissent au même bord droit.
-            let para = NSMutableParagraphStyle()
-            para.tabStops = [NSTextTab(textAlignment: .right, location: rightTab - (indent - 16))]
-            let s = NSMutableAttributedString(string: label, attributes: [
-                .font: NSFont.systemFont(ofSize: size), .foregroundColor: color,
-                .paragraphStyle: para])
-            s.append(NSAttributedString(string: "\t" + value, attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .regular),
-                .foregroundColor: color, .paragraphStyle: para]))
-            return s
+            func part(_ s: String) -> NSAttributedString {
+                NSAttributedString(string: s, attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .regular), .foregroundColor: color])
+            }
+            return self.rightAligned(part(label), part(value), indent: indent)
         }
 
         /// Ligne « libellé … valeur », valeur alignée à droite.
@@ -4314,22 +4401,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         func note(_ text: String, indent: CGFloat = 16) -> NSMenuItem {
             self.displayItem(NSAttributedString(string: text, attributes: [
                 .font: NSFont.systemFont(ofSize: 10),
-                .foregroundColor: NSColor.tertiaryLabelColor]), indent: indent)
+                .foregroundColor: UI.secondary]), indent: indent)
         }
 
         // En-tête : total de tokens du jour à droite — là où les autres sections
         // affichent des dollars, pour garder la même colonne de lecture.
-        let para = NSMutableParagraphStyle()
-        para.tabStops = [NSTextTab(textAlignment: .right, location: rightTab)]
-        let head = NSMutableAttributedString(string: I18n.t("Local models", "Modèles locaux"),
-            attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-                         .foregroundColor: NSColor.labelColor, .paragraphStyle: para])
-        if let t = u.localTokens {
-            head.append(NSAttributedString(string: "\t" + UI.humanTokens(t) + " tok", attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
-                .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: para]))
-        }
-        var items = [displayItem(head, indent: 16, toolTip: I18n.t(
+        var items = [providerHeader(I18n.t("Local models", "Modèles locaux"), icon: "local",
+                                    value: u.localTokens.map { UI.humanTokens($0) + " tokens" }, toolTip: I18n.t(
             "Runs on your Mac: no quota and no bill — so this counts tokens and requests, not dollars.",
             "Tourne sur ton Mac : ni quota ni facture — on compte donc des tokens et des requêtes, pas des dollars."))]
 
@@ -4344,7 +4422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ? I18n.t("nothing counted", "rien de compté")
                 : "\(models.values.reduce(0) { $0 + $1.requests }) req  ·  "
                   + UI.humanTokens(models.values.reduce(0.0) { $0 + $1.total })
-            items.append(row(name, value, indent: 28, size: 11, color: .secondaryLabelColor))
+            items.append(row(name, value, indent: 28, size: 11, color: UI.secondary))
 
             // Un modèle par ligne : chargés d'abord (temps restant avant déchargement),
             // puis ceux comptés aujourd'hui mais déjà sortis de la mémoire.
@@ -4355,7 +4433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let isLoaded = loaded.contains(model)
                 let key = rt.rawValue
                 items.append(liveRow(model, indent: 44, size: 10,
-                                     color: isLoaded ? .secondaryLabelColor : .tertiaryLabelColor) { u in
+                                     color: UI.secondary) { u in
                     var parts: [String] = []
                     if isLoaded { parts.append(UI.localTTL(u.localExpiry?[key]?[model])) }
                     parts.append((u.localByRuntime?[key]?[model]).map { UI.humanTokens($0.total) + " tok" } ?? "0 tok")
@@ -4367,11 +4445,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // GPU : occupation globale, puis les modèles qui tournent HORS Ollama / LM Studio
         // (scripts MLX, llama.cpp…), avec leur programme et depuis quand.
         if u.localGPU != nil || !procs.isEmpty {
-            items.append(liveRow("GPU", indent: 28, size: 11, color: .secondaryLabelColor) { u in
-                u.localGPU.map { String(format: "%.0f %%", $0) } ?? "—"
+            items.append(liveRow("GPU", indent: 28, size: 11, color: UI.secondary) { u in
+                u.localGPU.map { UI.pct($0) } ?? "—"
             })
             for p in procs {
-                items.append(liveRow(p.model, indent: 44, size: 10, color: .secondaryLabelColor) { _ in
+                items.append(liveRow(p.model, indent: 44, size: 10, color: UI.secondary) { _ in
                     "\(p.engine)  ·  " + UI.elapsed(Date().timeIntervalSince1970 - p.started)
                 })
                 items.append(note("\(p.program) · pid \(p.pid)", indent: 56))
@@ -4402,12 +4480,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Les résumés utilisent les mêmes quotas que le mode normal : aucune estimation.
     private func summarizedSections(_ u: Usage) -> [NSMenuItem] {
         var result: [NSMenuItem] = []
-        func add(_ id: String, _ name: String, cost: Double?, windows: [(String, Limit?)],
+        func add(_ id: String, _ name: String, cost: Double?, windows: [QuotaWindow],
                  status: String? = nil, details: [NSMenuItem]) {
             guard ContentPref.visible(id), !details.isEmpty else { return }
-            let parts = windows.compactMap { label, limit -> String? in
-                limit.map { label + " " + String(format: "%.0f%%", $0.remaining) }
-            }
+            let parts = windows.map { $0.label + " " + UI.pct($0.limit.remaining) }
             var title = name + (parts.isEmpty ? "" : "   " + parts.joined(separator: " · "))
             if let status = status { title += "   " + status }
             if let cost = cost { title += "   " + UI.humanCost(cost, decimals: 2) }
@@ -4421,32 +4497,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 let tip = details.compactMap { item in
                     (item.view?.subviews.first as? NSTextField)?.stringValue
+                        .replacingOccurrences(of: "\u{FFFC}", with: "").replacingOccurrences(of: "\t", with: "  ")
+                        .trimmingCharacters(in: .whitespaces)
                 }.joined(separator: "\n")
                 result.append(displayItem(NSAttributedString(string: title, attributes: [
                     .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.labelColor]), indent: 16, toolTip: tip))
             }
         }
-        add("claude", "Claude", cost: u.todayCost, windows: [("5h", u.fiveHour), (I18n.t("week", "hebdo"), u.sevenDay)], details: claudeItems(u))
-        add("codex", "Codex", cost: u.codexTodayCost, windows: [("5h", u.codexFiveHour), (I18n.t("week", "hebdo"), u.codexSevenDay)], details: codexItems(u))
-        add("ollama", "Ollama", cost: nil, windows: [(I18n.t("session", "session"), u.ollamaSession), (I18n.t("week", "hebdo"), u.ollamaWeekly)],
+        add("claude", "Claude", cost: u.todayCost, windows: u.claudeWindows, details: claudeItems(u))
+        add("codex", "Codex", cost: u.codexTodayCost, windows: u.codexWindows, details: codexItems(u))
+        add("ollama", "Ollama", cost: nil, windows: u.ollamaWindows,
             status: u.ollamaAlert ?? u.ollamaError ?? (u.ollamaSessionInactive == true ? I18n.t("session inactive", "session inactive") : nil), details: ollamaItems(u))
         for r in AddedProviders.readings {
-            var details = [providerHeader(r.name, cost: r.dailyCost)]
-            details += providerErrorItems(r)
-            var windows: [(String, Limit?)] = []
-            if let requests = r.dailyRequestsRemaining, let limit = r.dailyRequestLimit, limit > 0 {
-                let percent = max(0, min(100, requests / limit * 100))
-                let l = Limit(utilization: 100 - percent, resetsAt: nil)
-                windows.append(("daily", l))
-                details += compactQuota(symbol: "number", label: "daily", limit: l)
-            }
-            if r.freeQuotas != nil, r.error == nil {
-                if let plan = r.plan {
-                    windows += plan.map { ($0.label, Limit(utilization: $0.used, resetsAt: $0.resetsAt)) }
-                } else if let rem = r.remaining { windows.append((I18n.t("free", "gratuit"), Limit(utilization: 100 - rem, resetsAt: nil))) }
-                details += freeQuotaItems(r)
-            }
-            if let balance = balanceItem(r) { details.append(balance) }
+            let details = addedItems(r), windows = r.error == nil ? r.windows : []
             let status = providerStatus(r).map { Alibaba.requiresLogin($0) ? Alibaba.signInRequired : I18n.t("Unavailable", "Indisponible") }
             add(r.id, r.name, cost: r.dailyCost, windows: windows, status: status, details: details)
             if DetailedMenuStyle.current == .ultra, ContentPref.visible(r.id) {
@@ -4461,33 +4524,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return result
     }
 
-    func rebuildMenu(usage: Usage? = nil, loadingMessage: String? = nil,
-                     errorMessage: String? = nil, noticeMessage: String? = nil,
-                     offlineCost: Double? = nil) {
+    /// Un fournisseur ajouté : quotas, solde, ou message d'erreur.
+    private func addedItems(_ r: ProviderReading) -> [NSMenuItem] {
+        let icon = AddedProviders.configs.first { $0.id == r.id }?.iconID ?? r.id
+        var items = [providerHeader(r.name, icon: icon, value: r.dailyCost.map { UI.humanCost($0, decimals: 2) },
+            toolTip: I18n.t("Daily API spend; separate from the Claude/Codex total", "Dépense API du jour ; séparée du total Claude/Codex"))]
+        if r.error != nil { return items + providerErrorItems(r) }
+        if r.freeQuotas != nil {
+            items += freeQuotaItems(r)
+        } else {
+            let requests = r.dailyRequestLimit.map { "\(Int(r.dailyRequestsRemaining ?? 0))/\(Int($0)) " + I18n.t("requests", "requêtes") }
+            for w in r.windows { items += quotaItems(w, toolTip: requests) }
+        }
+        return items + [balanceItem(r)].compactMap { $0 }
+    }
+
+    func rebuildMenu(usage: Usage? = nil, loadingMessage: String? = nil) {
         menu.removeAllItems()
         liveRows.removeAll()
-        menu.addItem(headerItem())
+        menu.addItem(totalItem(usage?.totalTodayCost))
         menu.addItem(.separator())
-
-        // Une erreur sans aucune donnée connue → on affiche le message d'erreur seul.
-        let hardError = errorMessage ?? (usage == nil ? noticeMessage : nil)
 
         if let msg = loadingMessage {
             menu.addItem(displayItem(NSAttributedString(string: msg, attributes: [
                 .font: NSFont.systemFont(ofSize: 12),
-                .foregroundColor: NSColor.secondaryLabelColor,
+                .foregroundColor: UI.secondary,
             ])))
-        } else if let msg = hardError {
-            if let cost = offlineCost {
-                for item in costItems(total: cost) { menu.addItem(item) }
-                menu.addItem(.separator())
-            }
-            for line in msg.split(separator: "\n") {
-                menu.addItem(displayItem(NSAttributedString(string: String(line), attributes: [
-                    .font: NSFont.systemFont(ofSize: 12),
-                    .foregroundColor: NSColor.systemOrange,
-                ])))
-            }
         } else if let u = usage {
             if DetailedMenuStyle.current == .ultra || DetailedMenuStyle.current == .folded {
                 for item in summarizedSections(u) { menu.addItem(item) }
@@ -4505,19 +4567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             for r in AddedProviders.readings where ContentPref.visible(r.id) {
                 menu.addItem(.separator())
-                menu.addItem(providerHeader(r.name, cost: r.dailyCost,
-                    toolTip: I18n.t("Daily API spend; separate from the Claude/Codex total", "Dépense API du jour ; séparée du total Claude/Codex")))
-                if r.error != nil {
-                    for item in providerErrorItems(r) { menu.addItem(item) }
-                } else if r.freeQuotas != nil {
-                    for item in freeQuotaItems(r) { menu.addItem(item) }
-                } else if let requests = r.dailyRequestsRemaining, let limit = r.dailyRequestLimit, limit > 0 {
-                    let percent = max(0, min(100, requests / limit * 100))
-                    for item in compactQuota(symbol: "number", label: "daily",
-                                             limit: Limit(utilization: 100 - percent, resetsAt: nil),
-                                             toolTip: "\(Int(requests))/\(Int(limit)) \(I18n.t("requests", "requêtes"))") { menu.addItem(item) }
-                }
-                if r.error == nil, let balance = balanceItem(r) { menu.addItem(balance) }
+                for item in addedItems(r) { menu.addItem(item) }
             }
             let local = localItems(u)
             let switches = switchItems(u)
@@ -4529,17 +4579,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if showLocal && showSwitches { menu.addItem(.separator()) }
                 if showSwitches { for item in switches { menu.addItem(item) } }
             }
-            }
-            // Pied : coût total du jour (Claude + Codex) + projection.
-            if let total = u.totalTodayCost {
-                menu.addItem(.separator())
-                for item in costItems(total: total) { menu.addItem(item) }
-            }
-            // Incident transitoire (ex. 429) : on signale sans masquer les chiffres.
-            if let notice = noticeMessage {
-                menu.addItem(displayItem(NSAttributedString(string: notice, attributes: [
-                    .font: NSFont.systemFont(ofSize: 11),
-                    .foregroundColor: NSColor.systemOrange]), indent: 16))
             }
         }
 
@@ -4555,36 +4594,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 /// Imprime l'usage en texte (mode diagnostic terminal).
 func printUsage(_ u: Usage) {
-    func line(_ name: String, _ l: Limit?) {
-        guard let l = l else { print("\(name): non plafonné"); return }
-        let (f, e) = UI.bar(remaining: l.remaining)
-        let s = String(format: "%@: %.0f%% restant  [%@%@]  %@",
-                       name, l.remaining,
-                       String(repeating: "#", count: f),
-                       String(repeating: ".", count: e),
-                       UI.resetText(l.resetsAt))
-        print(s)
+    func quotas(_ windows: [QuotaWindow]) {
+        for w in windows {
+            let (f, e) = UI.bar(remaining: w.limit.remaining)
+            print("\(w.label.padding(toLength: 12, withPad: " ", startingAt: 0)): \(UI.pct(w.limit.remaining)) restant  ["
+                  + String(repeating: "#", count: f) + String(repeating: ".", count: e) + "]  " + UI.resetText(w.limit.resetsAt))
+            if let empty = w.emptyAt { print("              " + UI.paceText(empty)) }
+        }
+    }
+    func split(_ rows: [Breakdown.Split]?) {
+        for r in rows ?? [] {
+            let money = UI.humanCost(r.dollars, decimals: 2)
+            print("  \(r.label.padding(toLength: 12, withPad: " ", startingAt: 0))"
+                  + String(repeating: " ", count: max(0, 8 - money.count)) + "\(money)  (\(UI.humanTokens(r.tokens)))")
+        }
     }
     if let total = u.totalTodayCost {
-        let proj = UI.projectedCost(spentSoFar: total)
         print("Aujourd'hui  : ≈ \(UI.humanCost(total, decimals: 2)) (coût API équivalent, Claude+Codex)")
-        print("Projection   : ≈ \(UI.humanCost(proj, decimals: 0)) en fin de journée (au rythme actuel)")
+        if let proj = UI.projectedCost(spentSoFar: total) {
+            print("Projection   : ≈ \(UI.humanCost(proj)) en fin de journée (au rythme actuel)")
+        }
     }
     if let t = u.todayTokens {
         print("Tokens (jour): Claude \(UI.humanTokens(t))" +
               (u.codexTodayTokens.map { $0 > 0 ? "  ·  Codex \(UI.humanTokens($0))" : "" } ?? ""))
     }
     // Reflète le mode réellement choisi (menu « Barre de menus »), coût compris.
-    func pct(_ l: Limit?) -> String { l.map { String(format: "%.0f%%", $0.remaining) } ?? "—" }
-    let claudeBar = "5h \(pct(u.fiveHour))  ·  7j \(pct(u.sevenDay))"
-    let codexBar = (u.codexFiveHour.map { "5h \(pct($0))  ·  " } ?? "") + "7j \(pct(u.codexSevenDay))"
-    let ollamaBar = (u.ollamaSession.map { _ in "ses \(pct(u.ollamaSession))  ·  " } ?? "")
-        + "7j \(pct(u.ollamaWeekly))"
+    func bar(_ windows: [QuotaWindow]) -> String {
+        windows.isEmpty ? "—" : windows.map { "\($0.label) \(UI.pct($0.limit.remaining))" }.joined(separator: "  ·  ")
+    }
     let (barBody, barCost): (String, Double?) = {
         switch BarPref.current {
-        case .claude: return (claudeBar, u.todayCost)
-        case .codex:  return (codexBar, u.codexTodayCost)
-        case .ollama: return (ollamaBar, nil)
+        case .claude: return (bar(u.claudeWindows), u.todayCost)
+        case .codex:  return (bar(u.codexWindows), u.codexTodayCost)
+        case .ollama: return (bar(u.ollamaWindows), nil)
         case .total:  return ("", u.totalTodayCost)
         }
     }()
@@ -4594,18 +4637,14 @@ func printUsage(_ u: Usage) {
         ?? (barBody.isEmpty ? "$—" : "")
     print("Titre barre  : [\(BarPref.current.menuTitle)] \(barBody)" + barTail)
     print("— Claude" + (u.claudePlan.map { " (plan \($0))" } ?? "") + " —")
-    line("Fenêtre 5 h ", u.fiveHour)
-    line("Quota hebdo ", u.sevenDay)
-    line("Hebdo Sonnet", u.sevenDaySonnet)
-    line("Hebdo Opus  ", u.sevenDayOpus)
+    quotas(u.claudeWindows)
+    split(Breakdown.claude(u))
     print("— Codex" + (u.codexPlan.map { " (plan \($0))" } ?? "") + " —")
-    if u.codexFiveHour != nil { line("Codex 5 h   ", u.codexFiveHour) }
-    if u.codexSevenDay != nil { line("Codex hebdo ", u.codexSevenDay) }
+    quotas(u.codexWindows)
     if let asOf = u.codexAsOf { print("Codex relevé: \(UI.agoText(asOf))") }
     if u.ollamaSession != nil || u.ollamaWeekly != nil {
         print("— Ollama Cloud" + (u.ollamaPlan.map { " (plan \($0))" } ?? "") + " —")
-        line("Session     ", u.ollamaSession)
-        line("Hebdo       ", u.ollamaWeekly)
+        quotas(u.ollamaWindows)
         if let c = u.ollamaCost4w { print("Ollama (4 sem.): \(UI.humanCost(c, decimals: 2))") }
     }
     if u.localDetected != nil || u.localByRuntime != nil {
@@ -4630,17 +4669,8 @@ func printUsage(_ u: Usage) {
     }
     if let cc = u.codexTodayCost, let ct = u.codexTodayTokens {
         print("Codex (jour): \(UI.humanCost(cc, decimals: 2)) · \(UI.humanTokens(ct)) tokens")
-        if let i = u.codexTodayInput, let o = u.codexTodayOutput, let cr = u.codexTodayCacheRead, cc > 0 {
-            let m = u.codexOutputRatio ?? 6
-            let rows = [("cache read", cr, cr * 0.1), ("output", o, o * m), ("input", i, i * 1)]
-            let W = rows.reduce(0.0) { $0 + $1.2 }
-            for r in rows.sorted(by: { $0.2 > $1.2 }) where W > 0 {
-                let label = r.0.padding(toLength: 12, withPad: " ", startingAt: 0)
-                let money = UI.humanCost(cc * r.2 / W, decimals: 2)
-                print("  \(label)\(String(repeating: " ", count: max(0, 8 - money.count)))\(money)  (\(UI.humanTokens(r.1)))")
-            }
-        }
-    } else if u.codexFiveHour == nil {
+        split(Breakdown.codex(u))
+    } else if u.codexWindows.isEmpty {
         print("Codex       : données indisponibles")
     }
 }
@@ -4712,19 +4742,8 @@ if CommandLine.arguments.contains("--mock") {
     u.fiveHour = Limit(utilization: 30, resetsAt: Date().addingTimeInterval(2 * 3600))
     u.sevenDay = Limit(utilization: 80, resetsAt: Date().addingTimeInterval(36 * 3600))
     let c = Ccusage.read()
-    u.todayCost = c.todayCost
-    u.todayTokens = c.todayTokens
-    u.todayInput = c.todayInput
-    u.todayOutput = c.todayOutput
-    u.todayCacheWrite = c.todayCacheWrite
-    u.todayCacheRead = c.todayCacheRead
-    u.codexTodayCost = c.codexTodayCost
-    u.codexTodayTokens = c.codexTodayTokens
-    u.codexTodayInput = c.codexTodayInput
-    u.codexTodayCacheRead = c.codexTodayCacheRead
-    u.codexTodayOutput = c.codexTodayOutput
-    u.codexOutputRatio = c.codexOutputRatio
-    u.claudePlan = Auth.subscriptionType()
+    u.apply(c)
+    u.claudePlan = Auth.plan()
     let cl = CodexLimits.read()
     u.codexFiveHour = cl.fiveHour
     u.codexSevenDay = cl.sevenDay
@@ -4797,8 +4816,7 @@ extension AppDelegate: NSToolbarDelegate, NSTableViewDataSource, NSTableViewDele
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         guard id == PrefTab.add else { return nil }
         let item = NSToolbarItem(itemIdentifier: id)
-        item.label = I18n.t("Add Provider", "Ajouter un fournisseur"); item.toolTip = item.label
-        item.image = NSImage(systemSymbolName: "plus", accessibilityDescription: item.label)
+        item.label = I18n.t("Add a provider", "Ajouter un fournisseur")
         item.isBordered = true
         item.target = self; item.action = #selector(addProvider)
         return item
@@ -4833,8 +4851,6 @@ if CommandLine.arguments.contains("--once") {
         switch result {
         case .ok(let u): printUsage(u)
         case .partial(let u, let m): printUsage(u); print("Claude : \(m)")
-        case .authError: print("AUTH ERROR : session expirée et refresh impossible — reconnecte-toi à Claude.")
-        case .error(let m): print("ERREUR : \(m)")
         }
         exit(0)
     }

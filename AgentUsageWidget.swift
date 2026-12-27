@@ -15,59 +15,54 @@ import SwiftUI
 
 // MARK: - Instantané partagé
 
-/// Miroir de ce que l'app de barre de menus sait déjà. Tout est optionnel :
-/// un chiffre absent s'affiche « — » plutôt que de faire échouer le rendu.
+/// Ce que l'app de barre de menus sait déjà, filtré selon ses Réglages et traduit.
+/// Tout est optionnel : un champ absent ne doit jamais faire échouer le rendu.
 struct Snapshot: Codable {
-    var hiddenProviders: [String]?
-    var addedProviders: [AddedProviderSnapshot]?
     var updated: Double = 0
     var lang: String?                 // l'extension ne peut pas lire les prefs de l'app
-    var claudePlan: String?
-    var claudeFiveHour: Double?
-    var claudeFiveHourReset: Double?
-    var claudeWeek: Double?
-    var claudeWeekReset: Double?
-    var claudeCost: Double?
-    var codexPlan: String?
-    var codexFiveHour: Double?
-    var codexFiveHourReset: Double?
-    var codexWeek: Double?
-    var codexWeekReset: Double?
-    var codexCost: Double?
-    var codexAsOf: Double?
     var totalCost: Double?
     var projectedCost: Double?
-    /// Ventilation du coût du jour par type de token, calculée côté app (elle seule
-    /// connaît les rapports de prix et le mix de modèles).
+    var providers: [ProviderSnapshot]?
+    /// Ventilation du coût du jour par type de token (postes d'au moins 1 %).
     var claudeSplit: [SplitRow]?
     var codexSplit: [SplitRow]?
-    /// Ollama Cloud : deux fenêtres, sans heure de reset (l'API n'en publie pas).
-    var ollamaSession: Double?
-    var ollamaSessionReset: Double?
-    var ollamaWeek: Double?
-    var ollamaWeekReset: Double?
-    /// Coût Ollama sur 4 SEMAINES — jamais mêlé aux coûts du jour.
-    var ollamaCost4w: Double?
-    var ollamaPlan: String?
-    var ollamaAsOf: Double?
-    var ollamaError: String?
-    var ollamaSessionInactive: Bool?
-    /// Tokens du jour par fournisseur (Ollama absent : son API compte des requêtes,
-    /// pas des tokens).
-    var claudeTokens: Double?
-    var codexTokens: Double?
     var isFrench: Bool { lang == "fr" }
 }
 
-struct AddedProviderSnapshot: Codable, Identifiable {
+struct ProviderSnapshot: Codable, Identifiable {
     var id: String
+    var icon: String
     var name: String
-    var remaining: Double?
-    var dailyCost: Double?
-    var credit: Double?
-    var dailyRequestsRemaining: Double?
-    var dailyRequestLimit: Double?
+    var plan: String?
+    var cost: Double?
+    var asOf: Double?
     var error: String?
+    var windows: [WindowSnapshot]
+
+    /// La fenêtre la plus entamée : celle à montrer quand il n'y a place que pour une.
+    var tightest: WindowSnapshot? { windows.min { $0.left < $1.left } }
+}
+
+struct WindowSnapshot: Codable {
+    var label: String
+    var remaining: Double
+    var reset: Double?
+    var length: Double?
+    var emptyAt: Double?
+
+    /// Heure de reset passée sans nouvelle de l'app : la fenêtre est repartie à zéro.
+    private var expired: Bool { reset.map { $0 <= Date().timeIntervalSince1970 } ?? false }
+    var left: Double { expired ? 100 : max(0, min(100, remaining)) }
+    /// Part du temps restante (0–1) : le repère sur la barre.
+    var timeLeft: Double? {
+        guard let r = reset, let l = length, l > 0, !expired else { return nil }
+        let t = (r - Date().timeIntervalSince1970) / l
+        return t <= 1 ? t : nil
+    }
+    var empty: Date? {
+        guard !expired, let e = emptyAt, e > Date().timeIntervalSince1970 else { return nil }
+        return Date(timeIntervalSince1970: e)
+    }
 }
 
 struct SplitRow: Codable {
@@ -93,251 +88,216 @@ enum Store {
 // MARK: - Rendu
 
 func t(_ s: Snapshot, _ en: String, _ fr: String) -> String { s.isFrench ? fr : en }
+func locale(_ s: Snapshot) -> Locale { Locale(identifier: s.isFrench ? "fr_FR" : "en_US") }
 
 func humanCost(_ c: Double?, decimals: Int = 0) -> String {
     guard let c = c else { return "—" }
     return "$" + String(format: "%.\(decimals)f", c)
 }
+/// Sous 10 $, les centimes comptent encore.
+func shortCost(_ c: Double) -> String { humanCost(c, decimals: c < 10 ? 2 : 0) }
 
-/// Vert → orange → rouge, comme la barre de menus.
-func color(forRemaining r: Double) -> Color {
-    if r <= 10 { return .red }
-    if r <= 25 { return .orange }
-    return .green
+/// 1 234 567 → « 1 M ». Dupliqué côté extension : elle ne partage pas de code avec
+/// l'app (deux binaires distincts), seulement le format de l'instantané.
+func humanTokens(_ n: Double, _ s: Snapshot) -> String {
+    if n >= 1e9 { return String(format: "%.1f", locale: locale(s), n / 1e9) + t(s, " B", " Md") }
+    if n >= 1e6 { return String(format: "%.0f M", n / 1e6) }
+    if n >= 1e3 { return String(format: "%.0f k", n / 1e3) }
+    return String(format: "%.0f", n)
 }
 
-/// Reste relatif d'une fenêtre : « in 2 h », « dans 35 h ».
-func resetText(_ epoch: Double?, _ s: Snapshot) -> String? {
-    guard let e = epoch else { return nil }
-    let secs = e - Date().timeIntervalSince1970
-    guard secs > 0 else { return nil }
-    let h = Int(secs / 3600), m = Int(secs / 60) % 60
-    // Format court : la colonne fait 42 pt, « dans 145 h » n'y tient pas.
-    if h >= 1 { return "↻ \(h) h" }
-    return "↻ \(m) min"
+func pct(_ v: Double, _ s: Snapshot) -> String { String(format: "%.0f", v) + t(s, "%", "\u{A0}%") }
+
+/// Teintes de texte lisibles en petit, sur fond clair comme sombre (les mêmes que l'app).
+private func dynamic(_ light: Int, _ dark: Int) -> Color {
+    Color(nsColor: NSColor(name: nil) { a in
+        let v = a.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+        return NSColor(srgbRed: CGFloat(v >> 16) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+    })
+}
+let warningText = dynamic(0xA84A00, 0xFFB340)
+let criticalText = dynamic(0xC4161C, 0xFF6B62)
+
+/// Mêmes seuils que l'app : alerte à 25 % restants, critique à 10 %.
+func barColor(_ left: Double) -> Color { left <= 10 ? .red : left <= 25 ? .orange : .green }
+func textColor(_ left: Double) -> Color { left <= 10 ? criticalText : left <= 25 ? warningText : .primary }
+
+/// Temps avant le reset : « 4 j 9 h », « 2 h 05 », « 12 min ».
+func resetText(_ epoch: Double?, _ s: Snapshot) -> String {
+    guard let e = epoch else { return "" }
+    let secs = Int(e - Date().timeIntervalSince1970)
+    guard secs > 0 else { return "" }
+    if secs >= 86_400 { return "\(secs / 86_400) " + t(s, "d", "j") + " \(secs % 86_400 / 3600) h" }
+    if secs >= 3600 { return String(format: "%d h %02d", secs / 3600, secs % 3600 / 60) }
+    return "\(max(1, secs / 60)) min"
 }
 
-/// Une fenêtre de quota, sur UNE SEULE LIGNE : libellé · barre · % · reset.
-/// Le reset était auparavant sur sa propre ligne : à trois fournisseurs, la grande
-/// taille dépassait les ~300 pt utiles et le haut du widget était rogné (l'en-tête
-/// « Claude » disparaissait). Tout ramener sur une ligne fait gagner ~11 pt par
-/// quota, soit assez pour que tout tienne.
-struct QuotaLine: View {
-    let label: String
-    let remaining: Double?
-    let reset: Double?
-    let snap: Snapshot
-
-    var body: some View {
-        let c = remaining.map { color(forRemaining: $0) } ?? .secondary
-        HStack(spacing: 7) {
-            Text(label)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .frame(width: 46, alignment: .leading)
-                .lineLimit(1)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.quaternary)
-                    Capsule().fill(c)
-                        .frame(width: geo.size.width * CGFloat(max(0, min(100, remaining ?? 0)) / 100))
-                }
-            }
-            .frame(height: 4)
-            Text(remaining.map { String(format: "%.0f%%", $0) } ?? "—")
-                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(c)
-                .frame(width: 36, alignment: .trailing)
-            Text(resetText(reset, snap) ?? "")
-                .font(.system(size: 9).monospacedDigit())
-                .foregroundStyle(.tertiary)
-                .frame(width: 42, alignment: .trailing)
-                .lineLimit(1)
-        }
-        .frame(height: 15)
-        .help(t(snap, "Quota remaining", "Quota restant"))
+/// « À ce rythme : vide jeu. 31 vers 17 h » ; `short` : « vide jeu. vers 17 h ».
+func paceText(_ empty: Date, _ s: Snapshot, short: Bool = false) -> String {
+    let f = DateFormatter()
+    f.locale = locale(s)
+    let lead = short ? t(s, "empty ", "vide ") : t(s, "At this pace: empty ", "À ce rythme : vide ")
+    if empty.timeIntervalSinceNow < 86_400 {
+        f.dateFormat = "HH:mm"
+        let day = Calendar.current.isDateInToday(empty) ? "" : t(s, "tomorrow ", "demain ")
+        return lead + day + t(s, "at ", "à ") + f.string(from: empty)
     }
+    let day = short ? "EEE" : "EEE d"
+    f.dateFormat = t(s, day + " 'around' HH:00", day + " 'vers' H 'h'")
+    return lead + f.string(from: empty)
 }
 
-/// Un fournisseur : en-tête (nom · plan, coût à droite) puis ses fenêtres.
-struct ProviderBlock: View {
-    let name: String
-    let plan: String?
-    let cost: Double?
-    let rows: [(String, Double?, Double?)]
-    let snap: Snapshot
-
+/// Logo embarqué dans l'extension (monochrome sauf Claude), sinon un symbole système.
+struct ProviderIcon: View {
+    let id: String
+    var size: CGFloat = 14
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(name).font(.system(size: 12, weight: .semibold))
-                if let p = plan {
-                    Text(p).font(.system(size: 10)).foregroundStyle(.tertiary)
-                }
-                if name == "Codex", let epoch = snap.codexAsOf {
-                    let minutes = max(0, Int((Date().timeIntervalSince1970 - epoch) / 60))
-                    Text(minutes < 60 ? "· \(minutes) min" : "· \(minutes / 60) h")
-                        .font(.system(size: 9)).foregroundStyle(.tertiary)
-                        .help(t(snap, "Age of the Codex reading", "Âge du relevé Codex"))
-                }
-                Spacer(minLength: 4)
-                // Rien plutôt qu'un « — » : Ollama ne publie pas de coût du jour, et
-                // un tiret dans la colonne des dollars se lisait comme une panne.
-                if let c = cost {
-                    Text(humanCost(c, decimals: c < 10 ? 2 : 0))
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
-            if rows.isEmpty {
-                Text(t(snap, "no quota data", "pas de quota"))
-                    .font(.system(size: 10)).foregroundStyle(.tertiary)
+        let file = ["claude": "claude.ico", "codex": "codex.png", "openrouter": "openrouter.png"][id]
+        let logo = file.flatMap { f in
+            Bundle.main.resourceURL.flatMap { NSImage(contentsOf: $0.appendingPathComponent("ProviderIcons/" + f)) }
+        }
+        Group {
+            if let logo = logo {
+                Image(nsImage: logo).renderingMode(id == "claude" ? .original : .template).resizable()
             } else {
-                ForEach(rows.indices, id: \.self) { i in
-                    QuotaLine(label: rows[i].0, remaining: rows[i].1,
-                              reset: rows[i].2, snap: snap)
-                }
+                Image(systemName: id == "ollama" || id == "alibaba" ? "cloud" : "network").resizable()
             }
         }
+        .aspectRatio(contentMode: .fit)
+        .frame(width: size, height: size)
     }
 }
 
-/// Répartition des tokens du jour entre fournisseurs : barre empilée + légende.
-/// Réservée aux tailles où il reste de la place (un widget ne défile pas). Ollama
-/// n'y figure pas — son API ne publie pas de tokens, seulement des requêtes.
-struct TokenShareBar: View {
-    let snap: Snapshot
-
-    private var parts: [(name: String, tokens: Double, color: Color)] {
-        var p: [(String, Double, Color)] = []
-        if let c = snap.claudeTokens, c > 0 { p.append(("Claude", c, .blue)) }
-        if let x = snap.codexTokens, x > 0 { p.append(("Codex", x, .orange)) }
-        return p
-    }
-
+/// Portion pleine = ce qu'il reste ; repère vertical = part de temps restante.
+struct QuotaBar: View {
+    let window: WindowSnapshot
     var body: some View {
-        let total = parts.reduce(0.0) { $0 + $1.tokens }
-        if total > 0 {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(t(snap, "Tokens today", "Tokens du jour"))
-                    .font(.system(size: 9, weight: .medium)).foregroundStyle(.tertiary)
-                GeometryReader { geo in
-                    HStack(spacing: 1.5) {
-                        ForEach(parts.indices, id: \.self) { i in
-                            Capsule().fill(parts[i].color)
-                                .frame(width: max(3, (geo.size.width - 3) * CGFloat(parts[i].tokens / total)))
-                        }
-                    }
-                }
-                .frame(height: 6)
-                HStack(spacing: 10) {
-                    ForEach(parts.indices, id: \.self) { i in
-                        HStack(spacing: 3) {
-                            Circle().fill(parts[i].color).frame(width: 5, height: 5)
-                            Text("\(parts[i].name) \(Int((parts[i].tokens / total * 100).rounded()))%")
-                                .font(.system(size: 9).monospacedDigit())
-                                .foregroundStyle(.secondary).lineLimit(1)
-                            Text(humanTokens(parts[i].tokens))
-                                .font(.system(size: 8)).foregroundStyle(.tertiary).lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Design « ultra-lignes » (taille small)
-
-/// Un fournisseur au format compact : nom, mini-jauges de ses fenêtres, coût du jour.
-/// Sans plan ni heure de reset : à trois fournisseurs c'est ce qui tient dans la
-/// small, et ce sont les pourcentages colorés qui décident d'un coup d'œil. Le plan
-/// reste dans le menu de l'app, les resets partent en infobulle.
-struct MiniProvider: Identifiable {
-    let name: String
-    let plan: String?
-    let cost: Double?
-    let windows: [(String, Double?, Double?)]
-    var id: String { name }
-}
-
-/// Mini-jauge : barre de 10 pt + pourcentage coloré, sans libellé. Le couple
-/// (libellé, reset) part en infobulle — la ligne ne tient qu'avec ce rétrécissement.
-struct MiniWindowBar: View {
-    let snap: Snapshot
-    let label: String
-    let remaining: Double?
-    let reset: Double?
-
-    var help: String {
-        guard let r = remaining else { return t(snap, label, label) }
-        let pct = String(format: "%.0f", r)
-        var text = t(snap, "\(label): \(pct)% remaining", "\(label) : \(pct) % restant")
-        if let e = reset, let rel = resetText(e, snap) {
-            text += " · \(rel)"
-        }
-        return text
-    }
-
-    var body: some View {
-        let c = remaining.map { color(forRemaining: $0) } ?? .secondary
-        HStack(spacing: 2) {
+        GeometryReader { geo in
+            let x = window.timeLeft.map { CGFloat($0) * (geo.size.width - 2) }
             ZStack(alignment: .leading) {
-                Capsule().fill(.quaternary)
-                Capsule().fill(c)
-                    .frame(width: 10 * CGFloat(max(0, min(100, remaining ?? 0)) / 100),
-                           height: 3.5)
+                Capsule().fill(.primary.opacity(0.16)).frame(height: 6)
+                if window.left > 0.5 {
+                    Capsule().fill(barColor(window.left))
+                        .frame(width: max(6, geo.size.width * CGFloat(window.left / 100)), height: 6)
+                }
+                if let x = x {   // jour autour du repère
+                    Rectangle().frame(width: 5, height: 12).offset(x: x - 1.5).blendMode(.destinationOut)
+                }
             }
-            .frame(width: 10, height: 3.5)
-            if let r = remaining {
-                Text(String(format: "%.0f", r))
-                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(c)
-                    .frame(minWidth: 14, alignment: .trailing)
+            .frame(height: 12)
+            .compositingGroup()
+            .overlay(alignment: .leading) {
+                if let x = x { Rectangle().fill(.primary).frame(width: 2, height: 12).offset(x: x) }
             }
         }
-        .help(help)
+        .frame(height: 12)
     }
 }
 
-/// Une ligne de fournisseur en version small. Le coût à droite suit le même choix
-/// que le gros widget : pas de « — » fabriqué pour Ollama, la case reste vide.
-struct MiniProviderRow: View {
+/// Une fenêtre : libellé, barre, % restant, temps avant le reset ; rythme en dessous.
+struct QuotaRow: View {
+    let window: WindowSnapshot
     let snap: Snapshot
-    let p: MiniProvider
-
     var body: some View {
-        HStack(spacing: 3) {
-            Text(p.name)
-                .font(.system(size: 10, weight: .semibold))
-                .lineLimit(1)
-                // Colonne commune aux trois fournisseurs : les jauges s'alignent.
-                .minimumScaleFactor(0.8)
-                .frame(width: p.windows.count <= 1 ? 58 : 34, alignment: .leading)
-            ForEach(p.windows.indices, id: \.self) { i in
-                MiniWindowBar(snap: snap, label: p.windows[i].0,
-                              remaining: p.windows[i].1, reset: p.windows[i].2)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Text(window.label).font(.system(size: 12)).foregroundStyle(.secondary)
+                    .lineLimit(1).frame(width: 42, alignment: .leading)
+                QuotaBar(window: window)
+                Text(pct(window.left, snap)).font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(textColor(window.left)).lineLimit(1).frame(width: 42, alignment: .trailing)
+                Text(resetText(window.reset, snap)).font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.secondary).fixedSize().frame(width: 50, alignment: .trailing)
             }
-            if p.windows.isEmpty && p.cost == nil {
-                Text(p.plan ?? "—").font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            if let c = p.cost {
-                Text(humanCost(c, decimals: c < 10 ? 2 : 0))
-                    .font(.system(size: 9.5).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .layoutPriority(1)
+            if let empty = window.empty {
+                Text(paceText(empty, snap)).font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(warningText).lineLimit(1).padding(.leading, 50)
             }
         }
-        .frame(height: 14)
-        .help(
-            p.plan.map { plan in
-                t(snap, "\(p.name) plan \(plan)", "\(p.name) plan \(plan)")
-            } ?? t(snap, p.name, p.name)
-        )
+    }
+}
+
+/// Un fournisseur : en-tête (logo, nom, forfait, coût) puis ses fenêtres.
+struct ProviderBlock: View {
+    let p: ProviderSnapshot
+    let snap: Snapshot
+    var allWindows = true
+
+    private var age: String? {
+        guard let a = p.asOf else { return nil }
+        let min = Int((Date().timeIntervalSince1970 - a) / 60)
+        guard min > 15 else { return nil }   // un relevé récent n'a pas besoin de date
+        let span = min < 60 ? "\(min) min" : min < 1440 ? "\(min / 60) h" : "\(min / 1440) " + t(snap, "d", "j")
+        return t(snap, "\(span) ago", "il y a \(span)")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                ProviderIcon(id: p.icon)
+                Text(p.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                if let plan = p.plan {
+                    Text(plan).font(.system(size: 11, weight: .medium)).lineLimit(1)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(.primary.opacity(0.13), in: RoundedRectangle(cornerRadius: 5))
+                }
+                if let age = age { Text(age).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
+                Spacer(minLength: 4)
+                if let c = p.cost { Text(shortCost(c)).font(.system(size: 12, weight: .medium).monospacedDigit()) }
+            }
+            if let error = p.error {
+                Text(error).font(.system(size: 11)).foregroundStyle(warningText).lineLimit(1)
+            }
+            let shown = allWindows ? p.windows : p.tightest.map { [$0] } ?? []
+            ForEach(shown.indices, id: \.self) { QuotaRow(window: shown[$0], snap: snap) }
+        }
+    }
+}
+
+/// Des chiffres sans date passent pour frais même quand l'app est arrêtée.
+struct UpdatedText: View {
+    let snap: Snapshot
+    var body: some View {
+        let date = Date(timeIntervalSince1970: snap.updated)
+        let f = DateFormatter()
+        f.locale = locale(snap)
+        f.dateFormat = Calendar.current.isDateInToday(date) ? t(snap, "'at' HH:mm", "'à' HH:mm") : t(snap, "MMM d 'at' HH:mm", "'le' d MMM 'à' HH:mm")
+        let stale = Date().timeIntervalSince(date) > 3600
+        return Text(t(snap, "Updated ", "Mis à jour ") + f.string(from: date))
+            .font(.system(size: 11)).foregroundStyle(stale ? AnyShapeStyle(warningText) : AnyShapeStyle(.secondary)).lineLimit(1)
+    }
+}
+
+/// « Où part le coût Claude » : une barre empilée et sa légende.
+struct SplitBar: View {
+    let snap: Snapshot
+    let rows: [SplitRow]
+    private let colors = [dynamic(0x1F4E8C, 0x3E7CC9), dynamic(0x4C8BD6, 0x7FB2EC), dynamic(0xA9CCF2, 0xC9E0F8), dynamic(0x8A929C, 0x6E7680)]
+
+    var body: some View {
+        let total = rows.reduce(0) { $0 + $1.dollars }
+        VStack(alignment: .leading, spacing: 7) {
+            Text(t(snap, "Where Claude's cost goes", "Où part le coût Claude"))
+                .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+            GeometryReader { geo in
+                HStack(spacing: 2) {
+                    ForEach(rows.indices, id: \.self) { i in
+                        Rectangle().fill(colors[i % colors.count])
+                            .frame(width: max(2, (geo.size.width - 2 * CGFloat(rows.count - 1)) * CGFloat(rows[i].dollars / total)))
+                    }
+                }
+            }
+            .frame(height: 8).clipShape(RoundedRectangle(cornerRadius: 4))
+            HStack(spacing: 4) {
+                ForEach(rows.indices, id: \.self) { i in
+                    if i > 0 { Spacer(minLength: 2) }
+                    RoundedRectangle(cornerRadius: 2).fill(colors[i % colors.count]).frame(width: 8, height: 8)
+                    Text(rows[i].label).font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text(shortCost(rows[i].dollars)).font(.system(size: 11, weight: .semibold).monospacedDigit())
+                }
+            }
+            .lineLimit(1).minimumScaleFactor(0.75)
+        }
     }
 }
 
@@ -347,7 +307,12 @@ struct WidgetBody: View {
 
     var body: some View {
         if let s = snap, s.updated > 0 {
-            content(s)
+            let providers = s.providers ?? []
+            switch family {
+            case .systemSmall: small(s, providers)
+            case .systemLarge: large(s, providers)
+            default: medium(s, providers)
+            }
         } else {
             VStack(spacing: 4) {
                 Image(systemName: "menubar.arrow.up.rectangle")
@@ -359,123 +324,114 @@ struct WidgetBody: View {
         }
     }
 
-    private func rows(_ pairs: [(String, Double?, Double?)]) -> [(String, Double?, Double?)] {
-        pairs.filter { $0.1 != nil }
+    private func today(_ s: Snapshot) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Text(humanCost(s.totalCost)).font(.system(size: 12, weight: .semibold).monospacedDigit())
+            Text(t(s, "today", "aujourd’hui")).font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+        .lineLimit(1)
     }
 
-    private func claudeRows(_ s: Snapshot) -> [(String, Double?, Double?)] {
-        rows([(t(s, "5h", "5h"), s.claudeFiveHour, s.claudeFiveHourReset),
-              (t(s, "week", "hebdo"), s.claudeWeek, s.claudeWeekReset)])
-    }
-
-    private func codexRows(_ s: Snapshot) -> [(String, Double?, Double?)] {
-        rows([(t(s, "5h", "5h"), s.codexFiveHour, s.codexFiveHourReset),
-              (t(s, "week", "hebdo"), s.codexWeek, s.codexWeekReset)])
-    }
-
-    private func ollamaRows(_ s: Snapshot) -> [(String, Double?, Double?)] {
-        rows([(t(s, "session", "session"), s.ollamaSession, s.ollamaSessionReset),
-              (t(s, "week", "hebdo"), s.ollamaWeek, s.ollamaWeekReset)])
-    }
-
-    /// La taille small en « ultra-lignes » : une ligne par fournisseur sans en-tête,
-    /// puis le coût du jour en pied. Un fournisseur sans quota NI coût n'a rien à
-    /// montrer sur une ligne de ce gabarit : il est écarté plutôt que grisé.
-    private func smallBody(_ s: Snapshot) -> some View {
-        let providers = miniProviders(s)
-        return VStack(alignment: .leading, spacing: 7) {
-            ForEach(Array(providers.prefix(5))) { MiniProviderRow(snap: s, p: $0) }
-            if providers.count > 5 {
-                Text(t(s, "+\(providers.count - 5) in menu", "+\(providers.count - 5) dans le menu")).font(.system(size: 9)).foregroundStyle(.secondary)
-            }
-            if providers.isEmpty {
-                Text(t(s, "no quota data", "pas de quota"))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-            }
-            Spacer(minLength: 0)
-            footer(s)
+    /// Un widget NE DÉFILE PAS et rogne ce qui dépasse. `ViewThatFits` prend donc la
+    /// première version qui tient : tout, puis sans la ventilation, puis une seule
+    /// fenêtre par fournisseur, puis les quatre premiers.
+    private func large(_ s: Snapshot, _ providers: [ProviderSnapshot]) -> some View {
+        ViewThatFits(in: .vertical) {
+            largeColumn(s, providers, split: true)
+            largeColumn(s, providers, split: false)
+            largeColumn(s, providers, split: false, allWindows: false)
+            largeColumn(s, Array(providers.prefix(4)), split: false, allWindows: false)
         }
     }
 
-    private func miniProviders(_ s: Snapshot) -> [MiniProvider] {
-        var out = [
-            MiniProvider(name: "Claude", plan: s.claudePlan, cost: s.claudeCost,
-                         windows: claudeRows(s)),
-            MiniProvider(name: "Codex", plan: s.codexPlan, cost: s.codexCost,
-                         windows: codexRows(s)),
-        ]
-        let ollamaStatus = s.ollamaError ?? (s.ollamaSessionInactive == true ? t(s, "Inactive session", "Session inactive") : s.ollamaPlan)
-        if !ollamaRows(s).isEmpty || ollamaStatus != nil {
-            out.append(MiniProvider(name: "Ollama", plan: ollamaStatus, cost: nil,
-                                    windows: s.ollamaError == nil ? ollamaRows(s) : []))
-        }
-        out = out.filter {
-            !(s.hiddenProviders ?? []).contains($0.name.lowercased()) && (!$0.windows.isEmpty || $0.cost != nil || ($0.name == "Ollama" && $0.plan != nil))
-        }
-        for p in s.addedProviders ?? [] {
-            var windows: [(String, Double?, Double?)] = []
-            if let remaining = p.dailyRequestsRemaining, let limit = p.dailyRequestLimit, limit > 0 {
-                windows.append(("daily", max(0, min(100, remaining / limit * 100)), nil))
-            }
-            if windows.isEmpty, let remaining = p.remaining { windows.append(("quota", remaining, nil)) }  // ex. quota gratuit Alibaba
-            out.append(MiniProvider(name: p.name, plan: p.error, cost: p.dailyCost, windows: windows))
-        }
-        return out
-    }
-
-    @ViewBuilder
-    private func content(_ s: Snapshot) -> some View {
-        if s.addedProviders?.isEmpty == false || s.hiddenProviders?.isEmpty == false || s.ollamaError != nil || s.ollamaSessionInactive == true {
-            smallBody(s)
-        } else {
-        switch family {
-        case .systemLarge:
-            VStack(alignment: .leading, spacing: 9) {
-                ProviderBlock(name: "Claude", plan: s.claudePlan, cost: s.claudeCost,
-                              rows: claudeRows(s), snap: s)
-                Divider().opacity(0.35)
-                ProviderBlock(name: "Codex", plan: s.codexPlan, cost: s.codexCost,
-                              rows: codexRows(s), snap: s)
-                if !ollamaRows(s).isEmpty {
-                    Divider().opacity(0.35)
-                    ProviderBlock(name: "Ollama", plan: s.ollamaPlan ?? "cloud", cost: nil,
-                                  rows: ollamaRows(s), snap: s)
+    private func largeColumn(_ s: Snapshot, _ providers: [ProviderSnapshot], split: Bool, allWindows: Bool = true) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(humanCost(s.totalCost)).font(.system(size: 28, weight: .semibold).monospacedDigit())
+                Text(t(s, "today", "aujourd’hui")).font(.system(size: 12)).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                if let p = s.projectedCost {
+                    Text(t(s, "≈ \(humanCost(p)) by midnight", "≈ \(humanCost(p)) à minuit")).font(.system(size: 12)).foregroundStyle(.secondary)
                 }
-                // Le Spacer était AVANT le graphe : il absorbait tout l'espace libre
-                // et creusait un grand vide sous les quotas. Placé après le pied, le
-                // contenu reste groupé en haut et le surplus retombe en bas.
-                TokenShareBar(snap: s).padding(.top, 2)
-                footer(s)
-                Spacer(minLength: 0)
             }
-        case .systemSmall:
-            // Design « ultra-lignes » : une ligne par fournisseur (les resets et
-            // le plan partent en infobulle, les heures de reset restent au menu).
-            smallBody(s)
-        default:   // systemMedium : les deux gros fournisseurs, empilés.
-            VStack(alignment: .leading, spacing: 7) {
-                ProviderBlock(name: "Claude", plan: s.claudePlan, cost: s.claudeCost,
-                              rows: claudeRows(s), snap: s)
-                Divider().opacity(0.35)
-                ProviderBlock(name: "Codex", plan: s.codexPlan, cost: s.codexCost,
-                              rows: codexRows(s), snap: s)
-                Spacer(minLength: 0)
-                footer(s)
+            .lineLimit(1)
+            ForEach(providers) { p in
+                Spacer(minLength: 7)
+                if p.id != providers.first?.id { Divider(); Spacer(minLength: 7) }
+                ProviderBlock(p: p, snap: s, allWindows: allWindows)
             }
-        }
+            if split, let rows = s.claudeSplit, !rows.isEmpty {
+                Spacer(minLength: 7); Divider(); Spacer(minLength: 7)
+                SplitBar(snap: s, rows: rows)
+            }
+            Spacer(minLength: 7)
+            UpdatedText(snap: s)
         }
     }
 
-    private func footer(_ s: Snapshot) -> some View {
-        HStack(spacing: 4) {
-            Text(t(s, "Today", "Aujourd’hui")).font(.system(size: 10)).foregroundStyle(.secondary)
-            Text(humanCost(s.totalCost))
-                .font(.system(size: 10, weight: .semibold).monospacedDigit())
-            if let p = s.projectedCost {
-                Text("· ~\(humanCost(p))").font(.system(size: 10)).foregroundStyle(.tertiary)
+    private func medium(_ s: Snapshot, _ providers: [ProviderSnapshot]) -> some View {
+        ViewThatFits(in: .vertical) {
+            mediumColumn(s, Array(providers.prefix(2)), allWindows: true)
+            mediumColumn(s, Array(providers.prefix(2)), allWindows: false)
+        }
+    }
+
+    private func mediumColumn(_ s: Snapshot, _ providers: [ProviderSnapshot], allWindows: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(providers) { p in
+                ProviderBlock(p: p, snap: s, allWindows: allWindows)
+                Spacer(minLength: 5)
             }
-            Spacer(minLength: 0)
+            if providers.isEmpty { Spacer(minLength: 0) }
+            HStack { today(s); Spacer(minLength: 4); UpdatedText(snap: s) }
+        }
+    }
+
+    /// Le premier fournisseur en grand, les suivants sur une ligne, le coût du jour.
+    private func small(_ s: Snapshot, _ providers: [ProviderSnapshot]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let p = providers.first {
+                HStack(spacing: 5) {
+                    ProviderIcon(id: p.icon)
+                    Text(p.name).font(.system(size: 12, weight: .semibold))
+                    Spacer(minLength: 2)
+                    if let plan = p.plan { Text(plan).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary) }
+                }
+                .lineLimit(1)
+                Spacer(minLength: 4)
+                if let w = p.tightest {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text(pct(w.left, s)).font(.system(size: 28, weight: .semibold).monospacedDigit()).foregroundStyle(textColor(w.left))
+                        Text(w.label).font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    .lineLimit(1)
+                    QuotaBar(window: w).padding(.top, 2)
+                    if let empty = w.empty {
+                        Text(paceText(empty, s, short: true)).font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(warningText).lineLimit(1).minimumScaleFactor(0.8).padding(.top, 4)
+                    }
+                } else if let error = p.error {
+                    Text(error).font(.system(size: 11)).foregroundStyle(warningText).lineLimit(3)
+                } else if let c = p.cost {
+                    Text(shortCost(c)).font(.system(size: 28, weight: .semibold).monospacedDigit())
+                }
+                Spacer(minLength: 4)
+            }
+            ForEach(providers.dropFirst().prefix(1)) { p in
+                HStack(spacing: 5) {
+                    ProviderIcon(id: p.icon, size: 12)
+                    Text(p.name).font(.system(size: 11)).foregroundStyle(.secondary)
+                    Spacer(minLength: 2)
+                    if let w = p.tightest {
+                        Text(pct(w.left, s)).font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundStyle(textColor(w.left))
+                    } else if let c = p.cost {
+                        Text(shortCost(c)).font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    }
+                }
+                .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+            today(s)
         }
     }
 }
@@ -510,7 +466,7 @@ struct AgentUsageWidget: Widget {
                 .containerBackground(.fill.tertiary, for: .widget)
         }
         .configurationDisplayName("Agent Usage")
-        .description("Claude, Codex and Ollama quotas, and today's cost.")
+        .description("Quotas left, pace and today's cost for Claude, Codex and your other providers.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
     }
 }
@@ -523,66 +479,45 @@ struct SplitRowView: View {
     let row: SplitRow
     let share: Double          // 0–1, part du coût du fournisseur
     let compact: Bool
+    let snap: Snapshot
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
-                Text(row.label)
-                    .font(.system(size: compact ? 9.5 : 11))
-                    .lineLimit(1)
-                    .layoutPriority(1)
+                Text(row.label).font(.system(size: 11)).lineLimit(1)
                 if !compact {
-                    Text(humanTokens(row.tokens))
-                        .font(.system(size: 9)).foregroundStyle(.tertiary).lineLimit(1)
+                    Text(humanTokens(row.tokens, snap)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 2)
-                Text(humanCost(row.dollars, decimals: row.dollars < 10 ? 2 : 0))
-                    .font(.system(size: compact ? 9.5 : 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    // Les colonnes de la taille moyenne sont étroites : mieux vaut
-                    // rétrécir le montant que le tronquer en « $60… ».
-                    .minimumScaleFactor(0.8)
+                Text(shortCost(row.dollars)).font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .fixedSize()   // jamais tronqué en « $60… » : c'est le libellé qui cède
             }
             GeometryReader { geo in
-                Capsule().fill(.tint.opacity(0.65))
-                    .frame(width: max(1, geo.size.width * CGFloat(share)), height: 2.5)
+                Capsule().fill(.tint.opacity(0.65)).frame(width: max(1, geo.size.width * CGFloat(share)), height: 3)
             }
-            .frame(height: 2.5)
+            .frame(height: 3)
         }
     }
 }
 
-/// 1 234 567 → « 1,2 M ». Dupliqué côté extension : elle ne partage pas de code
-/// avec l'app (deux binaires distincts), seulement le format de l'instantané.
-func humanTokens(_ n: Double) -> String {
-    if n >= 1e9 { return String(format: "%.1fB", n / 1e9) }
-    if n >= 1e6 { return String(format: "%.0fM", n / 1e6) }
-    if n >= 1e3 { return String(format: "%.0fk", n / 1e3) }
-    return String(format: "%.0f", n)
-}
-
 struct SplitBlock: View {
+    let id: String
     let name: String
-    let cost: Double?
     let rows: [SplitRow]
     let compact: Bool
+    let snap: Snapshot
 
     var body: some View {
         let total = rows.reduce(0.0) { $0 + $1.dollars }
-        VStack(alignment: .leading, spacing: compact ? 2.5 : 4) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(name).font(.system(size: compact ? 11 : 12, weight: .semibold))
-                    .lineLimit(1)
+        VStack(alignment: .leading, spacing: compact ? 4 : 6) {
+            HStack(spacing: 5) {
+                ProviderIcon(id: id, size: 12)
+                Text(name).font(.system(size: 12, weight: .semibold)).lineLimit(1)
                 Spacer(minLength: 4)
-                Text(humanCost(cost, decimals: (cost ?? 0) < 10 ? 2 : 0))
-                    .font(.system(size: compact ? 10 : 11).monospacedDigit())
-                    .foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                Text(shortCost(total)).font(.system(size: 12, weight: .medium).monospacedDigit()).fixedSize()
             }
             ForEach(rows.indices, id: \.self) { i in
-                SplitRowView(row: rows[i],
-                             share: total > 0 ? rows[i].dollars / total : 0,
-                             compact: compact)
+                SplitRowView(row: rows[i], share: total > 0 ? rows[i].dollars / total : 0, compact: compact, snap: snap)
             }
         }
     }
@@ -615,35 +550,25 @@ struct CostDetailBody: View {
         let codex = s.codexSplit ?? []
         switch family {
         case .systemSmall:
-            // Trop étroit pour deux fournisseurs : Claude seul, et ses 3 premiers postes
-            // (le 4e, l'input, pèse quelques centimes).
+            // Trop étroit pour deux fournisseurs : le premier seul, et ses 3 premiers postes.
             VStack(alignment: .leading, spacing: 4) {
-                SplitBlock(name: "Claude", cost: s.claudeCost,
-                           rows: Array(claude.prefix(3)), compact: true)
+                if claude.isEmpty { block("codex", "Codex", Array(codex.prefix(3)), true, s) }
+                else { block("claude", "Claude", Array(claude.prefix(3)), true, s) }
                 Spacer(minLength: 0)
-                footer(s)
+                footer(s, updated: false)
             }
         case .systemLarge:
-            VStack(alignment: .leading, spacing: 10) {
-                if !claude.isEmpty {
-                    SplitBlock(name: "Claude", cost: s.claudeCost, rows: claude, compact: false)
-                }
-                if !codex.isEmpty {
-                    SplitBlock(name: "Codex", cost: s.codexCost, rows: codex, compact: false)
-                }
+            VStack(alignment: .leading, spacing: 14) {
+                if !claude.isEmpty { block("claude", "Claude", claude, false, s) }
+                if !codex.isEmpty { block("codex", "Codex", codex, false, s) }
                 Spacer(minLength: 0)
-                TokenShareBar(snap: s)
                 footer(s)
             }
         default:   // systemMedium : deux colonnes, sinon ça déborde en hauteur.
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .top, spacing: 14) {
-                    if !claude.isEmpty {
-                        SplitBlock(name: "Claude", cost: s.claudeCost, rows: claude, compact: true)
-                    }
-                    if !codex.isEmpty {
-                        SplitBlock(name: "Codex", cost: s.codexCost, rows: codex, compact: true)
-                    }
+                    if !claude.isEmpty { block("claude", "Claude", claude, true, s) }
+                    if !codex.isEmpty { block("codex", "Codex", codex, true, s) }
                 }
                 Spacer(minLength: 0)
                 footer(s)
@@ -651,12 +576,18 @@ struct CostDetailBody: View {
         }
     }
 
-    private func footer(_ s: Snapshot) -> some View {
-        HStack(spacing: 4) {
-            Text(t(s, "Today", "Aujourd’hui")).font(.system(size: 10)).foregroundStyle(.secondary)
-            Text(humanCost(s.totalCost))
-                .font(.system(size: 10, weight: .medium).monospacedDigit())
+    private func block(_ id: String, _ name: String, _ rows: [SplitRow], _ compact: Bool, _ s: Snapshot) -> some View {
+        SplitBlock(id: id, name: name, rows: rows, compact: compact, snap: s)
+    }
+
+    private func footer(_ s: Snapshot, updated: Bool = true) -> some View {
+        HStack(spacing: 5) {
+            Text(humanCost(s.totalCost)).font(.system(size: 12, weight: .semibold).monospacedDigit())
+            Text(t(s, "today", "aujourd’hui")).font(.system(size: 11)).foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            if updated { UpdatedText(snap: s) }
         }
+        .lineLimit(1)
     }
 }
 
