@@ -6,8 +6,10 @@ source = (pathlib.Path(__file__).resolve().parents[1] / 'AgentUsage.swift').read
 source = source[:source.index('// `--once` :')]
 source = source.replace('UserDefaults.standard.string(forKey: "detailedMenuStyle")', 'TestStyle.value')
 source = source.replace('static func visible(_ id: String) -> Bool { !hidden.contains(id) }', 'static func visible(_ id: String) -> Bool { true }')
+source = source.replace('UserDefaults.standard.data(forKey: prefsKey)', 'try? JSONEncoder().encode(TestProviders.values)')
 source += r'''
 enum TestStyle { static var value: String? = "normal" }
+enum TestProviders { static var values: [AddedProvider] = [] }
 let app = NSApplication.shared
 let delegate = AppDelegate()
 var usage = Usage()
@@ -38,6 +40,26 @@ assert(claude!.title.contains("90%"))
 TestStyle.value = "normal"
 delegate.rebuildMenu(usage: usage)
 assert(delegate.menu.items.count == normalCount)
+let alibaba = AddedProvider(name: "Alibaba", url: "", openRouter: false, alibaba: true)
+TestProviders.values = [alibaba]
+AddedProviders.readings = [ProviderReading(id: alibaba.id, name: alibaba.name, error: "Se connecter : " + Alibaba.login)]
+for style in ["normal", "compact", "ultra", "folded"] {
+    TestStyle.value = style
+    delegate.rebuildMenu(usage: usage)
+    let items = delegate.menu.items.flatMap { [$0] + ($0.submenu?.items ?? []) }
+    assert(!items.contains { $0.title.contains(Alibaba.login) || (($0.view?.subviews.first as? NSTextField)?.stringValue.contains(Alibaba.login) ?? false) })
+    let connect = items.first { $0.identifier?.rawValue == "alibaba-login" }!
+    assert(connect.target === delegate && connect.action != nil)
+    let preview = MenuPreviewDocument(items: [connect])
+    let button = preview.subviews.first as! NSButton
+    assert(button.target === delegate && button.action == connect.action)
+    assert((items.compactMap { $0.view?.frame.width }.max() ?? 0) < 500, "auth errors must not expand the menu")
+}
+TestStyle.value = "compact"
+AddedProviders.readings[0].error = String(repeating: "Long error message ", count: 30)
+delegate.rebuildMenu(usage: usage)
+let error = delegate.menu.items.compactMap { $0.view?.subviews.first as? NSTextField }.first { $0.stringValue.hasPrefix("Long error") }!
+assert(error.lineBreakMode == .byWordWrapping && error.frame.width < 300 && error.frame.height > 20)
 print("PASS: all menu versions preserve quotas, compact resets and expandable details")
 '''
 with tempfile.TemporaryDirectory(prefix='widget-menu-styles-test-') as tmp:

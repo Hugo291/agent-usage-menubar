@@ -309,9 +309,43 @@ shows daily API spending (`usage_daily`), the remaining **key budget** when
 a spending cap exists (`limit_remaining / limit`), and a **daily request gauge**
 from `free_model_daily_requests.remaining / limit`. Those numbers are calculated
 by OpenRouter server-side, so they include requests made from other machines that
-use the same API key. This is not the account's credit balance and does not require
-a management key.
+use the same API key. It also reads `GET https://openrouter.ai/api/v1/credits` for the
+**account balance** (`total_credits − total_usage`, all keys) and derives the account's
+**spend today** from the total seen at the end of the previous local day, so paid usage
+made through another key (e.g. one capped at $0 for free models) still shows in dollars.
+The first day the app sees the account, it counts from that first reading. No management
+key is required.
 [OpenRouter endpoint documentation](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-api-key).
+
+**Add a provider… → Alibaba Model Studio** (Qwen / DashScope). A DashScope API key cannot
+read quotas, only the Model Studio console can, so the app runs Alibaba's official CLI
+(`bl usage summary --days 1 --output json`) every 5 minutes and stores no secret itself.
+It shows the **free token quota** of the most-consumed model (`remaining / total`, every
+consumed model in the tooltip, with its expiry date) and the **tokens and calls over the
+last 24 h** with their **value in dollars**: tokens per model (`bl usage stats`) × the
+account console's per-token price (USD on the international site, cached 7 days). The
+highest price band is used (peak hours, largest context), hence the `≤`; models still
+inside their free quota count as $0 billed (tooltip). It is detected once the CLI is
+signed in:
+
+```bash
+npm i -g bailian-cli
+bl auth login --console --console-site international
+```
+
+**Token Plan (subscription).** When the account has one, the same console session also
+reads its quota (`zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage`, raw response —
+`bl usage token-plan` drops the monthly window): **5 h / week / month** used %, with the
+reset date. Those windows then replace the free-quota gauge in the bar and the widget;
+without a plan the free quota stays. The plan endpoint
+(`token-plan.<region>.maas.aliyuncs.com`) needs its own inference key, which the app never
+reads — usage only needs the console sign-in below.
+
+Use `--console-site domestic` for a China (Beijing) account. When the console session
+expires, the menu shows **Sign-in required** and **Sign in…**. Click it to launch the
+international console login in your default browser, finish signing in yourself,
+and the app refreshes the quotas automatically. The same button is available in
+Settings → Providers and in the menu preview; no terminal command is needed.
 
 For **Custom API**, supply a name, an HTTPS **usage endpoint**, and a key. The app
 makes a GET request with `Authorization: Bearer <key>`. Configure at least one

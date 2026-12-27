@@ -418,6 +418,7 @@ struct WidgetBody: View {
             if let remaining = p.dailyRequestsRemaining, let limit = p.dailyRequestLimit, limit > 0 {
                 windows.append(("daily", max(0, min(100, remaining / limit * 100)), nil))
             }
+            if windows.isEmpty, let remaining = p.remaining { windows.append(("quota", remaining, nil)) }  // ex. quota gratuit Alibaba
             out.append(MiniProvider(name: p.name, plan: p.error, cost: p.dailyCost, windows: windows))
         }
         return out

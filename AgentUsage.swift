@@ -123,10 +123,12 @@ struct AddedProvider: Codable {
     var openRouter: Bool
     var remainingPath: String = ""
     var dailyCostPath: String = ""
+    var alibaba: Bool? = nil  // Optionnel : les configs enregistrées avant Alibaba se décodent toujours.
+    var isAlibaba: Bool { alibaba == true }
 }
 
 struct DetectedProvider {
-    enum Kind { case builtIn(String), openRouter(hasKey: Bool), added, custom }
+    enum Kind { case builtIn(String), openRouter(hasKey: Bool), alibaba, added, custom }
     var name: String
     var source: String
     var url: String
@@ -143,6 +145,27 @@ struct ProviderReading: Codable {
     var dailyRequestsRemaining: Double?
     var dailyRequestLimit: Double?
     var error: String?
+    var freeQuotas: [FreeQuota]?  // Alibaba : modèles au quota gratuit entamé, le plus bas d'abord.
+    var plan: [PlanWindow]?  // Alibaba Token Plan (abonnement) : fenêtres 5 h / semaine / mois.
+    var tokens24h: Double?
+    var calls24h: Double?
+    var cost24h: Double?  // Alibaba : valeur au tarif des tokens des 24 h, quota gratuit compris.
+    var balance: Double?  // OpenRouter : solde du COMPTE (toutes clés), en dollars.
+    var totalCredits: Double?
+}
+
+/// Fenêtre de quota d'un abonnement : `used` en % (0–100), remise à zéro à `resetsAt`.
+struct PlanWindow: Codable {
+    var label: String
+    var used: Double
+    var resetsAt: Date?
+}
+
+struct FreeQuota: Codable {
+    var model: String
+    var remaining: Double
+    var total: Double
+    var expires: String?
 }
 
 /// Aucun transfert automatique de la clé vers une URL de redirection.
@@ -256,12 +279,19 @@ enum AddedProviders {
         if ["OPENROUTER_API_KEY", "OPENROUTER_KEY", "OR_API_KEY"].contains(where: { ProcessInfo.processInfo.environment[$0] != nil }) {
             found.append(("openrouter", "OpenRouter", "", I18n.t("Environment", "Environnement")))
         }
+        // Lancée par launchd, l'app ne voit pas toujours l'environnement du shell : la session `bl` compte aussi.
+        if ProcessInfo.processInfo.environment["DASHSCOPE_API_KEY"] != nil {
+            found.append(("alibaba", "Alibaba Model Studio", "", I18n.t("Environment", "Environnement")))
+        }
+        if FileManager.default.fileExists(atPath: home.appendingPathComponent(".bailian/config.json").path) {
+            found.append(("alibaba", "Alibaba Model Studio", "", "Bailian CLI"))
+        }
         var seen = Set<String>(), result: [DetectedProvider] = []
         for f in found {
             let name = f.id.lowercased() == "openrouter" ? "OpenRouter" : f.name
             let item = DetectedProvider(name: name, source: f.source, url: f.url, kind: classify(f.id, name: f.name, url: f.url))
             let key: String
-            switch item.kind { case .builtIn(let section): key = "builtin:" + section; case .openRouter: key = "openrouter"; default: key = f.id.lowercased() }
+            switch item.kind { case .builtIn(let section): key = "builtin:" + section; case .openRouter: key = "openrouter"; case .alibaba: key = "alibaba"; default: key = f.id.lowercased() }
             if let i = result.firstIndex(where: { $0.dedupe == key }) {
                 if !result[i].source.contains(f.source) { result[i].source += " · " + f.source }
                 continue
@@ -274,6 +304,9 @@ enum AddedProviders {
         let text = (id + " " + name + " " + url).lowercased()
         let host = URL(string: url)?.host?.lowercased() ?? ""
         if text.contains("openrouter") { return configs.contains { $0.openRouter } ? .added : .openRouter(hasKey: openRouterKey() != nil) }
+        if ["alibaba", "dashscope", "bailian", "modelstudio"].contains(where: text.contains) {
+            return configs.contains { $0.isAlibaba } ? .added : .alibaba
+        }
         if configs.contains(where: { $0.name.lowercased() == name.lowercased() }) { return .added }
         if ["127.0.0.1", "localhost", "::1"].contains(host) || text.contains("lmstudio") || text.contains("lm studio") {
             return .builtIn(I18n.t("Local models", "Modèles locaux"))
@@ -358,6 +391,7 @@ enum AddedProviders {
     }
     /// Exécuté en arrière-plan : GET uniquement, sans génération facturable.
     static func read(_ p: AddedProvider) -> ProviderReading {
+        if p.isAlibaba { return Alibaba.read(p) }
         var failure = ProviderReading(id: p.id, name: p.name)
         guard let url = validURL(p.url, openRouter: p.openRouter) else {
             failure.error = I18n.t("Invalid HTTPS URL", "URL HTTPS invalide"); return failure
@@ -366,6 +400,41 @@ enum AddedProviders {
         guard let key = key(p.id) ?? (p.openRouter ? openRouterKey() : nil), !key.isEmpty else {
             failure.error = I18n.t("API key missing or inaccessible", "Clé API absente ou inaccessible"); return failure
         }
+        let (object, error) = getJSON(url, key: key)
+        guard let obj = object else { failure.error = error; return failure }
+        var reading = parse(obj, provider: p)
+        // La clé du widget peut être bridée aux modèles gratuits (limite 0 $) pendant que la dépense
+        // passe par d'autres clés : /credits, lui, couvre tout le compte.
+        if p.openRouter, reading.error == nil, let credits = getJSON(URL(string: "https://openrouter.ai/api/v1/credits")!, key: key).0 {
+            applyCredits(credits, to: &reading)
+        }
+        return reading
+    }
+    static func applyCredits(_ object: Any, to r: inout ProviderReading, defaults: UserDefaults = .standard, now: Date = Date()) {
+        guard let total = number(object, path: "data.total_credits"), let used = number(object, path: "data.total_usage"),
+              total >= 0, used >= 0 else { return }
+        r.totalCredits = total
+        r.balance = total - used
+        r.dailyCost = max(r.dailyCost ?? 0, spentToday(used, defaults: defaults, now: now))
+    }
+    /// OpenRouter ne donne la dépense du jour que PAR CLÉ ; pour le compte entier, on retient le total
+    /// dépensé vu en dernier la veille (jour local). Pas vu hier → départ au total actuel.
+    // ponytail: la dépense faite avant la 1re lecture d'un jour sans lecture la veille est perdue ; /api/v1/activity exigerait une clé de gestion.
+    static func spentToday(_ used: Double, defaults: UserDefaults, now: Date) -> Double {
+        let key = "openRouterSpendBaseline", cal = Calendar.current
+        let today = cal.startOfDay(for: now).timeIntervalSince1970
+        let yesterday = cal.date(byAdding: .day, value: -1, to: cal.startOfDay(for: now))!.timeIntervalSince1970
+        var s = defaults.dictionary(forKey: key) ?? [:]
+        if s["day"] as? Double != today {
+            let carried = s["day"] as? Double == yesterday ? s["last"] as? Double : nil
+            s = ["day": today, "start": min(carried ?? used, used)]
+        }
+        s["last"] = used
+        defaults.set(s, forKey: key)
+        return used - (s["start"] as? Double ?? used)
+    }
+    /// GET authentifié, sans redirection : (JSON, nil) ou (nil, message d'erreur).
+    static func getJSON(_ url: URL, key: String) -> (Any?, String?) {
         var request = URLRequest(url: url)
         request.timeoutInterval = 10
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
@@ -375,26 +444,210 @@ enum AddedProviders {
         let session = URLSession(configuration: config, delegate: ProviderRedirectGuard(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let semaphore = DispatchSemaphore(value: 0)
-        var reading = failure
+        var result: (Any?, String?) = (nil, I18n.t("Request timed out", "Délai dépassé"))
         let task = session.dataTask(with: request) { data, response, error in
             defer { semaphore.signal() }
-            if error != nil { reading.error = I18n.t("Network error", "Erreur réseau"); return }
-            guard let http = response as? HTTPURLResponse else { reading.error = "HTTP"; return }
+            if error != nil { result.1 = I18n.t("Network error", "Erreur réseau"); return }
+            guard let http = response as? HTTPURLResponse else { result.1 = "HTTP"; return }
             guard http.statusCode == 200 else {
-                reading.error = http.statusCode == 401 || http.statusCode == 403
+                result.1 = http.statusCode == 401 || http.statusCode == 403
                     ? I18n.t("API key refused (HTTP \(http.statusCode))", "Clé API refusée (HTTP \(http.statusCode))") : "HTTP \(http.statusCode)"
                 return
             }
             guard let data = data, let obj = try? JSONSerialization.jsonObject(with: data) else {
-                reading.error = I18n.t("Invalid JSON response", "Réponse JSON invalide"); return
+                result.1 = I18n.t("Invalid JSON response", "Réponse JSON invalide"); return
             }
-            reading = parse(obj, provider: p)
+            result = (obj, nil)
         }
         task.resume()
         guard semaphore.wait(timeout: .now() + 13) == .success else {
-            task.cancel(); failure.error = I18n.t("Request timed out", "Délai dépassé"); return failure
+            task.cancel(); return (nil, I18n.t("Request timed out", "Délai dépassé"))
         }
-        return reading
+        return result
+    }
+}
+
+// MARK: - Alibaba Model Studio (quota gratuit + consommation)
+
+/// La clé DashScope (`sk-ws-…`) ne sert qu'à l'inférence : le quota n'est exposé que par la
+/// console. On passe par le CLI officiel `bl` (npm `bailian-cli`), qui garde sa propre session
+/// (`bl auth login --console --console-site international`) — aucun secret lu ici.
+enum Alibaba {
+    static let login = "bl auth login --console --console-site international"
+    static var signInRequired: String { I18n.t("Sign-in required", "Connexion requise") }
+    static func requiresLogin(_ error: String) -> Bool {
+        // Accepte aussi les anciennes lectures, avant le raccourcissement du message.
+        error == "Sign-in required" || error == "Connexion requise" || error.contains(login)
+    }
+    static func loginProcess(_ bin: String) -> Process {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: bin)
+        proc.arguments = ["auth", "login", "--console", "--console-site", "international"]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+        env["NO_COLOR"] = "1"
+        proc.environment = env
+        // Le CLI ouvre le navigateur et conserve le callback local jusqu'à la connexion
+        // (15 minutes maximum). Aucun jeton ni URL de callback dans les journaux de l'app.
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        return proc
+    }
+    static func binary() -> String? {
+        ["/opt/homebrew/bin/bl", "/usr/local/bin/bl"].first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+    static func read(_ p: AddedProvider) -> ProviderReading {
+        var failure = ProviderReading(id: p.id, name: p.name)
+        guard let bin = binary() else {
+            failure.error = I18n.t("Install the CLI: npm i -g bailian-cli", "Installer le CLI : npm i -g bailian-cli"); return failure
+        }
+        let (object, error) = run(bin, ["usage", "summary", "--days", "1"])
+        guard let obj = object else { failure.error = error; return failure }
+        var r = parse(obj, provider: p)
+        if r.error == nil, (r.tokens24h ?? 0) > 0 { addCost(&r, bin: bin) }
+        // Sans abonnement, l'API répond sans fenêtre : on reste sur le quota gratuit.
+        if r.error == nil, let raw = run(bin, ["console", "call", "--api", planAPI, "--data", "{}"]).0 {
+            let windows = planWindows(in: raw)
+            if !windows.isEmpty { r.plan = windows; r.remaining = windows.map { max(0, 100 - $0.used) }.min() }
+        }
+        return r
+    }
+    /// `bl usage token-plan` ne rend QUE 5 h / semaine ; le forfait mensuel n'existe que dans la réponse brute.
+    static let planAPI = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage"
+    /// `perXxxPercentage` est une FRACTION (0–1, le CLI la multiplie par 100) ; `perXxxResetTime` en ms.
+    static func planWindows(in object: Any) -> [PlanWindow] {
+        if let dict = object as? [String: Any] {
+            let found = [("per5Hour", "5h"), ("per1Week", I18n.t("week", "hebdo")), ("per1Month", I18n.t("month", "mois"))]
+                .compactMap { key, label -> PlanWindow? in
+                    guard let used = AddedProviders.number(dict, path: key + "Percentage") else { return nil }
+                    let reset = AddedProviders.number(dict, path: key + "ResetTime").map { Date(timeIntervalSince1970: $0 / 1000) }
+                    return PlanWindow(label: label, used: min(100, max(0, used * 100)), resetsAt: reset)
+                }
+            return found.isEmpty ? dict.values.lazy.map { planWindows(in: $0) }.first { !$0.isEmpty } ?? [] : found
+        }
+        return (object as? [Any])?.lazy.map { planWindows(in: $0) }.first { !$0.isEmpty } ?? []
+    }
+    /// `bl <args> --output json` : (JSON, nil) ou (nil, message d'erreur).
+    static func run(_ bin: String, _ args: [String]) -> (Any?, String?) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: bin)
+        proc.arguments = args + ["--output", "json"]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")  // `#!/usr/bin/env node`
+        env["NO_COLOR"] = "1"
+        proc.environment = env
+        let out = Pipe(), err = Pipe()
+        proc.standardOutput = out; proc.standardError = err
+        do { try proc.run() } catch { return (nil, "bl: \(error.localizedDescription)") }
+        let kill = DispatchWorkItem { proc.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: kill)
+        // Lus en parallèle : un tube plein bloquerait `bl` (et donc l'autre lecture).
+        var errData = Data()
+        let group = DispatchGroup()
+        DispatchQueue.global().async(group: group) { errData = err.fileHandleForReading.readDataToEndOfFile() }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        group.wait(); proc.waitUntilExit(); kill.cancel()
+        guard proc.terminationStatus == 0 else {
+            return (nil, message(status: proc.terminationStatus, stderr: String(decoding: errData, as: UTF8.self)))
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) else {
+            return (nil, I18n.t("Invalid JSON response", "Réponse JSON invalide"))
+        }
+        return (obj, nil)
+    }
+    /// Dollars des 24 h : tokens par modèle (`usage stats`) × tarif de la console du compte (USD en
+    /// international). Échec silencieux : les tokens restent affichés, sans montant.
+    static func addCost(_ r: inout ProviderReading, bin: String) {
+        // `monitor` sur 48 h glissantes ⊇ la fenêtre de `usage stats --days 1` (hier + aujourd'hui).
+        guard let monitor = run(bin, ["monitor", "models", "--days", "2", "--max-results", "50"]).0 as? [String: Any],
+              let called = (monitor["list"] as? [[String: Any]])?
+                .filter({ (AddedProviders.number($0, path: "callSuccessCount") ?? 0) > 0 })
+                .compactMap({ $0["model"] as? String }), !called.isEmpty,
+              let stats = run(bin, ["usage", "stats", "--model", called.joined(separator: ","), "--days", "1"]).0 as? [String: Any],
+              let items = stats["items"] as? [[String: Any]] else { return }
+        var priced: [String: [String: Double]] = [:]
+        for model in Set(items.compactMap { $0["model"] as? String }) { priced[model] = prices(model, bin: bin) }
+        // Le quota gratuit part en premier (et `bl usage freetier` coupe le modèle à épuisement).
+        let covered = Set((r.freeQuotas ?? []).filter { $0.remaining > 0 }.map { $0.model })
+        (r.cost24h, r.dailyCost) = cost(items, prices: priced, covered: covered)
+    }
+    /// (valeur au tarif, part facturée). Modèle sans tarif au token (image, vidéo…) : ignoré.
+    static func cost(_ items: [[String: Any]], prices: [String: [String: Double]], covered: Set<String>) -> (Double?, Double?) {
+        var value = 0.0, billed = 0.0, any = false
+        for item in items {
+            guard let model = item["model"] as? String, let p = prices[model], let input = p["input_token"] else { continue }
+            let n = { AddedProviders.number(item, path: $0) ?? 0 }
+            let split = n("input_token") + n("output_token") + n("input_token_cache")
+            let dollars = ((split > 0 ? n("input_token") : n("total_token")) * input   // sans ventilation : tout en entrée
+                + n("output_token") * (p["output_token"] ?? input)
+                + n("input_token_cache") * (p["input_token_cache"] ?? input)) / 1_000_000
+            value += dollars; any = true
+            if !covered.contains(model) { billed += dollars }
+        }
+        return any ? (value, billed) : (nil, nil)
+    }
+    static let catalogAPI = "zeldaHttp.dashscopeModel./zelda/api/v1/modelCenter/listFoundationModels"
+    /// Tarif par type de token ($ / M), mis en cache 7 jours.
+    // ponytail: max des tranches (heures pleines, plus gros contexte) → montant majoré, affiché « ≤ ».
+    static func prices(_ model: String, bin: String, defaults: UserDefaults = .standard) -> [String: Double]? {
+        let key = "alibabaPrices", now = Date().timeIntervalSince1970
+        var cache = defaults.dictionary(forKey: key) ?? [:]
+        if let hit = cache[model] as? [String: Double], now - (hit["at"] ?? 0) < 7 * 86_400 { return hit }
+        let query = ["input": ["pageNo": 1, "pageSize": 50, "group": true, "model": model, "queryPrice": true] as [String: Any]]
+        guard let data = try? JSONSerialization.data(withJSONObject: query),
+              let obj = run(bin, ["console", "call", "--api", catalogAPI, "--data", String(decoding: data, as: UTF8.self)]).0 else { return nil }
+        var found = prices(in: obj, model: model) ?? [:]  // vide aussi en cache : pas de requête à chaque rafraîchissement
+        found["at"] = now
+        cache[model] = found
+        defaults.set(cache, forKey: key)
+        return found
+    }
+    static func prices(in object: Any, model: String) -> [String: Double]? {
+        if let dict = object as? [String: Any] {
+            if dict["model"] as? String == model, let rows = dict["prices"] as? [[String: Any]] {
+                var out: [String: Double] = [:]
+                for row in rows {
+                    guard let type = row["type"] as? String, let price = AddedProviders.number(row, path: "price") else { continue }
+                    out[type] = max(out[type] ?? 0, price)
+                }
+                return out["input_token"] == nil ? nil : out
+            }
+            return dict.values.lazy.compactMap { prices(in: $0, model: model) }.first
+        }
+        return (object as? [Any])?.lazy.compactMap { prices(in: $0, model: model) }.first
+    }
+    /// Code 3 = AUTH chez `bl` ; sinon le message d'erreur JSON écrit sur stderr, ou sa dernière ligne.
+    static func message(status: Int32, stderr: String) -> String {
+        if status == 3 { return signInRequired }
+        if status == 15 { return I18n.t("bl timed out", "bl : délai dépassé") }  // SIGTERM du minuteur
+        let json = stderr.components(separatedBy: "\n\n").compactMap {
+            ((try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any])?["error"] as? [String: Any]
+        }.last?["message"] as? String
+        let line = stderr.split(separator: "\n").last.map(String.init)
+        return "bl (\(status)) : " + String((json ?? line ?? "?").prefix(120))
+    }
+    static func parse(_ object: Any, provider p: AddedProvider) -> ProviderReading {
+        var r = ProviderReading(id: p.id, name: p.name)
+        guard let root = object as? [String: Any], let rows = root["freeTier"] as? [[String: Any]] else {
+            r.error = I18n.t("No supported usage data", "Aucune donnée de consommation reconnue"); return r
+        }
+        let quotas = rows.compactMap { row -> FreeQuota? in
+            guard let model = row["model"] as? String,
+                  let left = AddedProviders.number(row, path: "remaining"),
+                  let total = AddedProviders.number(row, path: "total"), total > 0, (0...total).contains(left) else { return nil }
+            return FreeQuota(model: model, remaining: left, total: total, expires: row["expires"] as? String)
+        }
+        // Seuls les modèles entamés comptent : les dizaines de quotas intacts ne disent rien.
+        r.freeQuotas = Array(quotas.filter { $0.remaining < $0.total }
+            .sorted { $0.remaining / $0.total < $1.remaining / $1.total }.prefix(10))
+        r.remaining = r.freeQuotas?.first.map { $0.remaining / $0.total * 100 } ?? (quotas.isEmpty ? nil : 100)
+        if let usage = root["usage"] as? [String: Any] {
+            r.calls24h = AddedProviders.number(usage, path: "successfulCalls")
+            r.tokens24h = (usage["usages"] as? [[String: Any]])?
+                .first { $0["key"] as? String == "total_token" }.flatMap { AddedProviders.number($0, path: "value") }
+        }
+        return r
     }
 }
 
@@ -2425,6 +2678,18 @@ final class MenuPreviewDocument: NSView {
                 y += row.frame.height
             } else {
                 let title = item.title + (item.submenu == nil ? "" : "  ›")
+                if item.identifier?.rawValue == "alibaba-login" {
+                    let button = NSButton(title: title, target: item.target, action: item.action)
+                    button.isBordered = false
+                    button.alignment = .left
+                    button.isEnabled = item.isEnabled
+                    button.font = NSFont.menuFont(ofSize: 13)
+                    button.frame = NSRect(x: 24, y: y + 3, width: width - 48, height: 20)
+                    button.toolTip = item.toolTip
+                    addSubview(button)
+                    y += 26
+                    continue
+                }
                 let field = NSTextField(labelWithString: title)
                 field.font = NSFont.menuFont(ofSize: 13)
                 field.frame = NSRect(x: 24, y: y + 3, width: width - 48, height: 20)
@@ -3002,6 +3267,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return out
     }
 
+    /// OpenRouter : solde du compte, toutes clés confondues.
+    private func balanceItem(_ r: ProviderReading) -> NSMenuItem? {
+        guard let balance = r.balance, let total = r.totalCredits else { return nil }
+        let text = I18n.t("Balance: ", "Solde : ") + UI.humanCost(balance, decimals: 2) + " / " + UI.humanCost(total, decimals: 2)
+            + " · " + I18n.t("spent ", "dépensé ") + UI.humanCost(total - balance, decimals: 2)
+        return displayItem(NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]), indent: 16,
+            toolTip: I18n.t("Whole account; today's spend is in the header", "Compte entier ; la dépense du jour est dans l'en-tête"))
+    }
+
+    /// Alibaba : quota gratuit du modèle le plus entamé (tous dans l'infobulle) + consommation sur 24 h.
+    private func freeQuotaItems(_ r: ProviderReading) -> [NSMenuItem] {
+        let quotas = r.freeQuotas ?? []
+        func note(_ s: String, indent: CGFloat = 16, toolTip: String? = nil) -> NSMenuItem {
+            displayItem(NSAttributedString(string: s, attributes: [
+                .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]), indent: indent, toolTip: toolTip)
+        }
+        func used(_ q: FreeQuota) -> String {
+            "\(q.model) · \(UI.humanTokens(q.total - q.remaining)) / \(UI.humanTokens(q.total)) " + I18n.t("used", "consommés")
+        }
+        var items: [NSMenuItem] = []
+        for w in r.plan ?? [] {
+            items += compactQuota(symbol: "calendar", label: w.label, limit: Limit(utilization: w.used, resetsAt: w.resetsAt),
+                                  toolTip: I18n.t("Token Plan: ", "Token Plan : ") + String(format: "%.2f", w.used) + "% " + I18n.t("used", "consommés"))
+        }
+        if let q = quotas.first {
+            let tip = quotas.map { used($0) + ($0.expires.map { I18n.t(" · expires ", " · expire le ") + $0 } ?? "") }
+            items += compactQuota(symbol: "gift", label: I18n.t("free", "gratuit"),
+                                  limit: Limit(utilization: 100 - q.remaining / q.total * 100, resetsAt: nil),
+                                  toolTip: tip.joined(separator: "\n"))
+            items.append(note(used(q), indent: 40))
+        } else {
+            items.append(note(r.remaining == nil ? I18n.t("No active free quota (pay-as-you-go)", "Aucun quota gratuit actif (paiement à l'usage)")
+                                                 : I18n.t("Free quota untouched", "Quota gratuit intact")))
+        }
+        if let tokens = r.tokens24h {
+            let calls = r.calls24h.map { " · \(Int($0)) " + I18n.t("calls", "appels") } ?? ""
+            let dollars = r.cost24h.map { " · ≤ " + UI.humanCost($0, decimals: 2) } ?? ""
+            let tip = r.cost24h.map { _ in
+                I18n.t("At full (peak) price, free quota included; billed: ≤ ", "Au tarif plein (heures pleines), quota gratuit compris ; facturé : ≤ ")
+                    + UI.humanCost(r.dailyCost ?? 0, decimals: 2)
+            }
+            items.append(note(I18n.t("24 h: ", "24 h : ") + UI.humanTokens(tokens) + " tokens" + calls + dollars, toolTip: tip))
+        }
+        return items
+    }
+
     private func headerItem() -> NSMenuItem {
         let builtIn = [("claude", "Claude"), ("codex", "Codex"), ("ollama", "Ollama")]
         var providers = builtIn.filter { ContentPref.visible($0.0) }
@@ -3340,7 +3652,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             more.addItem(withTitle: "")
             more.lastItem?.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: I18n.t("Actions", "Actions"))
             for (title, action) in [(I18n.t("Edit…", "Modifier…"), #selector(editProvider(_:))),
-                                    (I18n.t("Remove…", "Supprimer…"), #selector(removeProvider(_:)))] {
+                                    (I18n.t("Remove…", "Supprimer…"), #selector(removeProvider(_:)))]
+                where !(p.isAlibaba && action == #selector(editProvider(_:))) {
                 more.addItem(withTitle: title)
                 more.lastItem?.target = self; more.lastItem?.action = action; more.lastItem?.representedObject = p.id
             }
@@ -3349,7 +3662,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sw.state = ContentPref.visible(p.id) ? .on : .off
             sw.identifier = NSUserInterfaceItemIdentifier(p.id)
             sw.target = self; sw.action = #selector(preferenceVisibilityChanged(_:))
-            let s = NSStackView(views: [name, more, sw])
+            var views: [NSView] = [name]
+            if p.isAlibaba {
+                let connect = NSButton(title: alibabaLoginTitle, target: self, action: #selector(connectAlibaba))
+                connect.isEnabled = alibabaLogin == nil && Alibaba.binary() != nil
+                views.append(connect)
+            }
+            views += [more, sw]
+            let s = NSStackView(views: views)
             s.orientation = .horizontal; s.alignment = .centerY; s.spacing = 8
             return s
         }
@@ -3498,6 +3818,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var addedRefreshAt: Date?
     private var addedGeneration = 0
+    private var alibabaLogin: Process?
+    private var alibabaLoginTitle: String {
+        alibabaLogin == nil ? I18n.t("Sign in…", "Se connecter…") : I18n.t("Signing in…", "Connexion en cours…")
+    }
+
+    private func alibabaLoginItem() -> NSMenuItem {
+        let item = NSMenuItem(title: alibabaLoginTitle, action: #selector(connectAlibaba), keyEquivalent: "")
+        item.target = self
+        item.identifier = NSUserInterfaceItemIdentifier("alibaba-login")
+        item.isEnabled = alibabaLogin == nil && Alibaba.binary() != nil
+        item.toolTip = I18n.t("Open Alibaba sign-in in your browser", "Ouvrir la connexion Alibaba dans le navigateur")
+        return item
+    }
+
+    private func providerStatus(_ r: ProviderReading) -> String? {
+        guard let error = r.error else { return nil }
+        return Alibaba.requiresLogin(error) ? Alibaba.signInRequired : error
+    }
+
+    private func providerErrorItems(_ r: ProviderReading) -> [NSMenuItem] {
+        guard let status = providerStatus(r) else { return [] }
+        var items = [displayItem(NSAttributedString(string: status, attributes: [
+            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.systemOrange]),
+            indent: 16, toolTip: r.error, wrapWidth: rightTab)]
+        if AddedProviders.configs.contains(where: { $0.id == r.id && $0.isAlibaba }) {
+            items.append(alibabaLoginItem())
+        }
+        return items
+    }
+
+    @objc private func connectAlibaba() {
+        guard alibabaLogin == nil, let bin = Alibaba.binary() else { return }
+        let proc = Alibaba.loginProcess(bin)
+        alibabaLogin = proc
+        proc.terminationHandler = { [weak self] process in
+            DispatchQueue.main.async {
+                guard let self, self.alibabaLogin === process else { return }
+                self.alibabaLogin = nil
+                self.refreshAddedProviders(force: true)
+                self.rebuildMenu(usage: self.lastUsage ?? Usage())
+                if self.preferencesWindow?.isVisible == true { self.buildPreferences() }
+                if process.terminationStatus != 0 {
+                    self.providerMessage(I18n.t("Alibaba sign-in did not finish. Try again from Sign in…",
+                        "La connexion Alibaba n’a pas abouti. Réessaie avec Se connecter…"))
+                }
+            }
+        }
+        do {
+            try proc.run()
+            rebuildMenu(usage: lastUsage ?? Usage())
+            if preferencesWindow?.isVisible == true { buildPreferences() }
+        } catch {
+            alibabaLogin = nil
+            providerMessage(I18n.t("Could not start Alibaba sign-in. Check that bailian-cli is installed.",
+                "Impossible de lancer la connexion Alibaba. Vérifie l’installation de bailian-cli."))
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        alibabaLogin?.terminationHandler = nil
+        if alibabaLogin?.isRunning == true { alibabaLogin?.terminate() }
+    }
 
     private func refreshAddedProviders(force: Bool) {
         if !force, let date = addedRefreshAt, Date().timeIntervalSince(date) < 300 { return }
@@ -3551,6 +3933,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch d.kind {
             case .builtIn(let section): icon.image = ProviderIcons.image(section.lowercased(), appearance: alert.window.effectiveAppearance)
             case .openRouter: icon.image = ProviderIcons.image("openrouter", appearance: alert.window.effectiveAppearance)
+            case .alibaba: break
             case .added: icon.image = ProviderIcons.image(d.name.lowercased(), appearance: alert.window.effectiveAppearance)
             case .custom: break
             }
@@ -3576,6 +3959,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .builtIn(let section): trailing = status(I18n.t("Tracked: \(section)", "Suivi : \(section)"))
             case .added: trailing = status(I18n.t("Already added", "Déjà ajouté"))
             case .openRouter(let hasKey): trailing = button(hasKey ? I18n.t("Add", "Ajouter") : I18n.t("Set Up…", "Configurer…"))
+            case .alibaba: trailing = button(I18n.t("Add", "Ajouter"))
             case .custom: trailing = button(I18n.t("Set Up…", "Configurer…"))
             }
             let spacer = NSView()
@@ -3604,6 +3988,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 refreshAddedProviders(force: true)
                 if preferencesWindow?.isVisible == true { buildPreferences() }
             } else { showProviderEditor(nil, openRouter: true) }
+        } else if case .alibaba = d.kind {
+            // Pas de clé ni d'URL : `bl` porte la session ; une erreur guide l'installation ou la connexion.
+            AddedProviders.save(AddedProviders.configs + [AddedProvider(name: "Alibaba", url: "", openRouter: false, alibaba: true)])
+            refreshAddedProviders(force: true)
+            if preferencesWindow?.isVisible == true { buildPreferences() }
         } else {
             showProviderEditor(nil, openRouter: false, name: d.name)
         }
@@ -4025,6 +4414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if DetailedMenuStyle.current == .folded {
                 let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 let submenu = NSMenu()
+                submenu.autoenablesItems = false
                 for detail in details { submenu.addItem(detail) }
                 item.submenu = submenu
                 result.append(item)
@@ -4042,7 +4432,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             status: u.ollamaAlert ?? u.ollamaError ?? (u.ollamaSessionInactive == true ? I18n.t("session inactive", "session inactive") : nil), details: ollamaItems(u))
         for r in AddedProviders.readings {
             var details = [providerHeader(r.name, cost: r.dailyCost)]
-            if let error = r.error { details.append(displayItem(NSAttributedString(string: error))) }
+            details += providerErrorItems(r)
             var windows: [(String, Limit?)] = []
             if let requests = r.dailyRequestsRemaining, let limit = r.dailyRequestLimit, limit > 0 {
                 let percent = max(0, min(100, requests / limit * 100))
@@ -4050,7 +4440,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 windows.append(("daily", l))
                 details += compactQuota(symbol: "number", label: "daily", limit: l)
             }
-            add(r.id, r.name, cost: r.dailyCost, windows: windows, status: r.error, details: details)
+            if r.freeQuotas != nil, r.error == nil {
+                if let plan = r.plan {
+                    windows += plan.map { ($0.label, Limit(utilization: $0.used, resetsAt: $0.resetsAt)) }
+                } else if let rem = r.remaining { windows.append((I18n.t("free", "gratuit"), Limit(utilization: 100 - rem, resetsAt: nil))) }
+                details += freeQuotaItems(r)
+            }
+            if let balance = balanceItem(r) { details.append(balance) }
+            let status = providerStatus(r).map { Alibaba.requiresLogin($0) ? Alibaba.signInRequired : I18n.t("Unavailable", "Indisponible") }
+            add(r.id, r.name, cost: r.dailyCost, windows: windows, status: status, details: details)
+            if DetailedMenuStyle.current == .ultra, ContentPref.visible(r.id) {
+                for item in details where item.identifier?.rawValue == "alibaba-login" { result.append(item) }
+            }
         }
         let local = localItems(u)
         let localStatus = u.localTokens.map { UI.humanTokens($0) + " tokens" } ?? I18n.t("no tokens counted", "aucun token compté")
@@ -4106,14 +4507,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 menu.addItem(.separator())
                 menu.addItem(providerHeader(r.name, cost: r.dailyCost,
                     toolTip: I18n.t("Daily API spend; separate from the Claude/Codex total", "Dépense API du jour ; séparée du total Claude/Codex")))
-                if let error = r.error {
-                    menu.addItem(displayItem(NSAttributedString(string: error, attributes: [.foregroundColor: NSColor.systemOrange]), indent: 16))
+                if r.error != nil {
+                    for item in providerErrorItems(r) { menu.addItem(item) }
+                } else if r.freeQuotas != nil {
+                    for item in freeQuotaItems(r) { menu.addItem(item) }
                 } else if let requests = r.dailyRequestsRemaining, let limit = r.dailyRequestLimit, limit > 0 {
                     let percent = max(0, min(100, requests / limit * 100))
                     for item in compactQuota(symbol: "number", label: "daily",
                                              limit: Limit(utilization: 100 - percent, resetsAt: nil),
                                              toolTip: "\(Int(requests))/\(Int(limit)) \(I18n.t("requests", "requêtes"))") { menu.addItem(item) }
                 }
+                if r.error == nil, let balance = balanceItem(r) { menu.addItem(balance) }
             }
             let local = localItems(u)
             let switches = switchItems(u)

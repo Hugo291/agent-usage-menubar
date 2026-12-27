@@ -64,7 +64,23 @@ let encoded = try! JSONEncoder().encode([p, custom])
 let restored = try! JSONDecoder().decode([AddedProvider].self, from: encoded)
 assert(restored[1].remainingPath == custom.remainingPath)
 assert(!String(data: encoded, encoding: .utf8)!.contains("test-only-key"))
-print("PASS: OpenRouter request quota, unlimited/BYOK, custom JSON, errors, HTTPS validation, authenticated GET and config round-trip")
+let suite = UserDefaults(suiteName: "widget-openrouter-test-\(UUID().uuidString)")!
+let day1 = Date(timeIntervalSince1970: 1_790_000_000), day2 = day1.addingTimeInterval(86_400), day5 = day1.addingTimeInterval(4 * 86_400)
+var acct = ProviderReading(id: "x", name: "OpenRouter"); acct.dailyCost = 0
+AddedProviders.applyCredits(["data": ["total_credits": 10, "total_usage": 0.25]], to: &acct, defaults: suite, now: day1)
+assert(acct.balance == 9.75 && acct.totalCredits == 10 && acct.dailyCost == 0, "first sight: no spend attributed to today")
+AddedProviders.applyCredits(["data": ["total_credits": 10, "total_usage": 0.40]], to: &acct, defaults: suite, now: day1)
+assert(abs((acct.dailyCost ?? 0) - 0.15) < 1e-9, "account spend since the start of the day, all keys")
+acct.dailyCost = 0
+AddedProviders.applyCredits(["data": ["total_credits": 10, "total_usage": 0.50]], to: &acct, defaults: suite, now: day2)
+assert(abs((acct.dailyCost ?? 0) - 0.10) < 1e-9, "next day starts from yesterday's last total")
+acct.dailyCost = 0
+AddedProviders.applyCredits(["data": ["total_credits": 10, "total_usage": 0.90]], to: &acct, defaults: suite, now: day5)
+assert(acct.dailyCost == 0, "several days unseen: never lump them into today")
+var keyed = ProviderReading(id: "x", name: "OpenRouter"); keyed.dailyCost = 2.5
+AddedProviders.applyCredits(["data": ["usage": 1]], to: &keyed, defaults: suite, now: day5)
+assert(keyed.dailyCost == 2.5 && keyed.balance == nil, "no /credits data: keep the per-key figure")
+print("PASS: OpenRouter request quota, unlimited/BYOK, custom JSON, account balance and daily spend, errors, HTTPS validation, authenticated GET and config round-trip")
 '''
 with tempfile.TemporaryDirectory(prefix='widget-provider-test-') as tmp:
     root = pathlib.Path(tmp)
