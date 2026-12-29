@@ -128,11 +128,11 @@ read with the OAuth token Claude Code stores in your **macOS keychain**. On a Ma
 limits are **shared across all Claude surfaces** (Desktop, Code, claude.ai), so the figures
 already include your Desktop usage.
 
-**Self-refreshing token (no terminal needed).** The OAuth access token expires every few
-hours. The widget **renews it itself** using the refresh token in the keychain, then writes
-the updated item back through the Keychain API (never on a command line, where other processes
-could read it) — so you never have to keep a terminal open. It only ever touches the
-access/refresh token; it never reads your prompts.
+**Read-only token.** The OAuth access token expires every few hours and **Claude Code renews
+it** whenever you use it. The app only reads the keychain item, never writes it: macOS reserves an
+item to the last app that wrote it, so a write here would make Claude Code ask for keychain access
+again. If Claude Code stays unused past the expiry, the menu says so and the Claude quotas wait for
+its next run. The app never reads your prompts.
 
 **Gentle on the endpoint.** `/usage` rate-limits rapid polling, so the widget refreshes in
 the background every ~10 min and, on menu open, only re-fetches when the data is older than
@@ -387,7 +387,6 @@ The built binary lives at `~/Applications/AgentUsage.app/Contents/MacOS/AgentUsa
 ```bash
 AgentUsage --once     # real /usage + ccusage call, print and exit
 AgentUsage --mock     # no network: fake quotas + real ccusage / Codex data
-AgentUsage --refresh  # force an OAuth token refresh + rewrite the keychain item
 AgentUsage --notify-test  # send a sample notification
 ```
 

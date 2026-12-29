@@ -4,6 +4,8 @@ import subprocess
 import tempfile
 
 source = (pathlib.Path(__file__).resolve().parents[1] / 'AgentUsage.swift').read_text()
+# Claude Code's keychain item is read-only: writing it locks Claude Code out, renewing without writing signs it out.
+assert not any(word in source for word in ('add-generic-password', 'refresh_token"', 'oauth/token'))
 source = source[:source.index('// `--once` :')]
 source += r'''
 func near(_ a: Double?, _ b: Double, _ what: String) { assert(abs((a ?? .nan) - b) < 1e-6, "\(what): \(a ?? .nan) != \(b)") }
@@ -14,6 +16,11 @@ assert(Auth.planName(["subscriptionType": "max", "rateLimitTier": "default_claud
 assert(Auth.planName(["subscriptionType": "max", "rateLimitTier": "default_claude_max_5x"]) == "Max")
 assert(Auth.planName(["subscriptionType": "pro"]) == "Pro")
 assert(Auth.planName([:]) == nil)
+
+// Token: handed out until its expiry, never after.
+func credential(_ left: Double) -> [String: Any] { ["claudeAiOauth": ["accessToken": "t", "expiresAt": (Date().timeIntervalSince1970 + left) * 1000]] }
+assert(Auth.validAccessToken(credential(60)) == "t")
+assert(Auth.validAccessToken(credential(-1)) == nil)
 
 // Model limits: weekly_scoped only, and only once used.
 let scoped = Fetcher.scoped(from: [

@@ -11,7 +11,7 @@ fetch = fetch.replace('let c = Ccusage.read()', 'let c = Ccusage.Data(codexToday
 fetch = fetch.replace('let cl = CodexLimits.read()', 'let cl = CodexLimits.Snapshot(fiveHour: Limit(utilization: 30, resetsAt: nil), sevenDay: Limit(utilization: 19, resetsAt: nil), plan: "plus", asOf: Date())')
 fetch = fetch.replace('if let ol = OllamaLimits.read()', 'if false, let ol = OllamaLimits.read()')
 fetch = fetch.replace('readLocal(into: &u)', '// Local probe disabled in isolated test')
-fetch = fetch.replace('guard let token = Auth.ensureToken()', 'guard let token = Optional<String>.none')
+fetch = fetch.replace('guard let token = Auth.token()', 'guard let token = Optional<String>.none')
 source = source[:start] + fetch + source[end:]
 start = source.index('// `--once` :')
 source = source[:start] + '''

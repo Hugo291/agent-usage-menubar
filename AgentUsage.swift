@@ -1181,20 +1181,18 @@ enum ResetWatcher {
     }
 }
 
-// MARK: - Authentification OAuth (lecture + rafraîchissement autonome du token)
+// MARK: - Authentification OAuth (lecture seule)
 
-/// Gère le jeton OAuth de Claude Code stocké dans le trousseau (item
-/// « Claude Code-credentials »). Le widget sait **rafraîchir lui-même** le jeton
-/// via le `refresh_token` quand il expire, puis le réécrit dans le trousseau.
-/// → plus besoin de lancer Claude Code dans le terminal pour le renouveler.
-/// Tout le reste de l'item (autres clés) est préservé tel quel à la réécriture.
+/// Lit le jeton OAuth de Claude Code dans le trousseau (item « Claude Code-credentials »),
+/// sans JAMAIS l'écrire : macOS réserve l'item à la dernière app qui l'écrit, et `security`
+/// (donc Claude Code) devrait alors redemander l'accès. Ne pas renouveler le jeton non plus :
+/// le refresh_token change à chaque usage, un renouvellement non réécrit déconnecte Claude Code.
 enum Auth {
-    /// client_id public de Claude Code (même valeur que le CLI).
-    static let clientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-    static let tokenURL = URL(string: "https://console.anthropic.com/v1/oauth/token")!
     static let service = "Claude Code-credentials"
+    static var expiredMessage: String {
+        I18n.t("Claude token expired. Use Claude Code to renew it.", "Jeton Claude expiré. Utilise Claude Code pour le renouveler.")
+    }
 
-    /// Lit TOUT le credential JSON (on conserve les autres clés à la réécriture).
     static func readCredential() -> [String: Any]? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
@@ -1207,81 +1205,18 @@ enum Auth {
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
-    /// Réécrit le credential dans le trousseau (même item, en place). Par l'API, pas par
-    /// `security … -w <json>` : un argument de commande est lisible par `ps`. Écrire est
-    /// permis à toute app (droit « encrypt » de l'item) ; relire, non : la lecture passe
-    /// donc toujours par `security`, seul à en avoir le droit avec Claude Code.
-    @discardableResult
-    static func writeCredential(_ obj: [String: Any]) -> Bool {
-        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return false }
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service, kSecAttrAccount as String: NSUserName(),
-            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail]
-        return SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecSuccess
-    }
-
-    /// Access token encore valide (marge de 2 min), sinon nil.
+    /// Access token encore valide, sinon nil.
     static func validAccessToken(_ cred: [String: Any]) -> String? {
         guard let o = cred["claudeAiOauth"] as? [String: Any],
               let tok = o["accessToken"] as? String, !tok.isEmpty else { return nil }
         if let exp = (o["expiresAt"] as? NSNumber)?.doubleValue {
-            let nowMs = Date().timeIntervalSince1970 * 1000
-            if nowMs >= exp - 120_000 { return nil }   // expiré ou sur le point de l'être
+            if Date().timeIntervalSince1970 * 1000 >= exp { return nil }
         }
         return tok
     }
 
-    /// Rafraîchit via le refresh_token, réécrit le trousseau, renvoie le nouvel
-    /// access token (ou nil en cas d'échec : réseau, refresh_token invalide…).
-    static func refresh(_ cred: [String: Any]) -> String? {
-        guard var o = cred["claudeAiOauth"] as? [String: Any],
-              let rt = o["refreshToken"] as? String, !rt.isEmpty else { return nil }
-        var req = URLRequest(url: tokenURL)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("claude-usage-widget/1.0", forHTTPHeaderField: "User-Agent")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "grant_type": "refresh_token",
-            "refresh_token": rt,
-            "client_id": clientID,
-        ])
-        req.timeoutInterval = 15
-
-        var result: [String: Any]?
-        var status = -1
-        let sem = DispatchSemaphore(value: 0)
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
-            if let http = resp as? HTTPURLResponse { status = http.statusCode }
-            if let data = data { result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] }
-            sem.signal()
-        }.resume()
-        sem.wait()
-
-        Fetcher.dbg("refresh → HTTP \(status)")
-        guard status == 200, let r = result,
-              let newAccess = r["access_token"] as? String, !newAccess.isEmpty else { return nil }
-        o["accessToken"] = newAccess
-        if let newRefresh = r["refresh_token"] as? String, !newRefresh.isEmpty {
-            o["refreshToken"] = newRefresh   // rotation : on persiste le nouveau pour rester en phase
-        }
-        if let expiresIn = (r["expires_in"] as? NSNumber)?.doubleValue {
-            o["expiresAt"] = (Date().timeIntervalSince1970 + expiresIn) * 1000
-        }
-        var full = cred
-        full["claudeAiOauth"] = o
-        let ok = writeCredential(full)
-        Fetcher.dbg("réécriture trousseau: \(ok ? "ok" : "échec")")
-        return newAccess
-    }
-
-    /// Token prêt à l'emploi : valide depuis le trousseau, sinon rafraîchi.
-    /// nil seulement si aucun credential présent ou refresh impossible.
-    static func ensureToken() -> String? {
-        guard let cred = readCredential() else { return nil }
-        if let tok = validAccessToken(cred) { return tok }
-        Fetcher.dbg("token expiré → refresh…")
-        return refresh(cred)
-    }
+    /// nil si aucun credential, ou jeton expiré que Claude Code n'a pas encore renouvelé.
+    static func token() -> String? { readCredential().flatMap(validAccessToken) }
 
     /// Nom COMMERCIAL du forfait. Depuis le 30/10/2026, « Max 20x » s'appelle « Ultra » et
     /// « Max 5x » simplement « Max ». Le trousseau garde « max » dans les deux cas : seul
@@ -1420,27 +1355,19 @@ enum Fetcher {
             // Modèles locaux : détection (toujours) + compteurs du jour (s'il y en a).
             readLocal(into: &u)
 
-            dbg("préparation du token (lecture trousseau / refresh si expiré)…")
-            guard let token = Auth.ensureToken() else {
-                dbg("aucun token exploitable (ni valide, ni rafraîchissable)")
-                done(.partial(u, I18n.t("Claude session expired. Sign back in to Claude.", "Session Claude expirée. Reconnecte-toi à Claude."))); return
+            dbg("lecture du token dans le trousseau…")
+            guard let token = Auth.token() else {
+                dbg("aucun token valide")
+                done(.partial(u, Auth.expiredMessage)); return
             }
 
             u.claudePlan = Auth.plan() ?? u.claudePlan
             dbg("token prêt, requête /usage…")
-            var (code, obj, errMsg) = callUsage(token)
-
-            // Token rejeté malgré tout : on force un refresh puis on réessaie une fois.
-            if code == 401 || code == 403 {
-                dbg("401/403 → refresh forcé + nouvel essai")
-                if let cred = Auth.readCredential(), let t2 = Auth.refresh(cred) {
-                    (code, obj, errMsg) = callUsage(t2)
-                }
-            }
+            let (code, obj, errMsg) = callUsage(token)
 
             dbg("réponse /usage (code=\(code), err=\(String(describing: errMsg)))")
             if let e = errMsg, code < 0 { done(.partial(u, e)); return }          // vrai échec réseau
-            if code == 401 || code == 403 { done(.partial(u, I18n.t("Claude session expired. Sign back in to Claude.", "Session Claude expirée. Reconnecte-toi à Claude."))); return }
+            if code == 401 || code == 403 { done(.partial(u, Auth.expiredMessage)); return }
             guard code == 200, let obj = obj else { done(.partial(u, "HTTP \(code)")); return }
 
             u.fiveHour = limit(from: obj["five_hour"])
@@ -4761,30 +4688,6 @@ if CommandLine.arguments.contains("--mock") {
         print("Cache : ÉCHEC de round-trip")
     }
     exit(0)
-}
-
-// `--refresh` : force un renouvellement du token OAuth (refresh_token → nouvel
-// access token) et le réécrit dans le trousseau. Sert à valider que le widget
-// est autonome (plus besoin de lancer Claude Code). N'imprime jamais les jetons.
-if CommandLine.arguments.contains("--refresh") {
-    guard let cred = Auth.readCredential() else {
-        print("REFRESH : aucun credential dans le trousseau (item « Claude Code-credentials »).")
-        exit(1)
-    }
-    if let o = cred["claudeAiOauth"] as? [String: Any],
-       let exp = (o["expiresAt"] as? NSNumber)?.doubleValue {
-        let d = Date(timeIntervalSince1970: exp / 1000)
-        print("Avant   : access token expirait \(UI.resetText(d))")
-    }
-    if Auth.refresh(cred) != nil, let fresh = Auth.readCredential(),
-       let o = fresh["claudeAiOauth"] as? [String: Any],
-       let exp = (o["expiresAt"] as? NSNumber)?.doubleValue {
-        let d = Date(timeIntervalSince1970: exp / 1000)
-        print("Après   : OK — token rafraîchi et réécrit. Expire \(UI.resetText(d)).")
-        exit(0)
-    }
-    print("Après   : ÉCHEC du refresh (réseau ? refresh_token invalide ? écriture trousseau refusée ?).")
-    exit(1)
 }
 
 // Import ciblé sans lancer de fenêtre ni afficher la clé.
